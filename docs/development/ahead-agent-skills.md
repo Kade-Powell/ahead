@@ -51,7 +51,8 @@ container; each request creates a task with one of two intents:
 
 Created when the human explicitly asks to learn. Teaching tasks:
 
-- use verified code and document anchors;
+- use verified code and document anchors for project claims, or self-contained
+  examples for general concepts;
 - teach one coherent concept at a time;
 - use mission, calibration, retrieval, practice and learning evidence;
 - preserve the human caret and selection;
@@ -75,7 +76,8 @@ These are shipped under `ahead-agent-skills/builtins/` and are AHEAD-owned versi
 
 | Skill | Role | Activation |
 |---|---|---|
-| `ahead-teaching` | Mission-based, code-grounded teaching and learning evidence | Explicit teaching task or linked teaching arc |
+| `ahead-teaching` | Mission-based teaching with learning evidence, grounded in code when relevant | Explicit teaching task or linked teaching arc |
+| `ahead-visual-explainer` | Interactive walkthrough of a general concept or process | Explicit visual request or when a walkthrough helps explain a concept |
 | `ahead-diagnosing-bugs` | Reproduction, minimization, falsifiable hypotheses, experiments and regression evidence | Assistance task with a hard bug, regression or performance symptom |
 | `ahead-research` | Bounded primary-source research that leaves a cited artifact | A decision depends on external or version-sensitive facts |
 | `ahead-codebase-design` | Vocabulary and design questions about modules, interfaces, seams and depth | Design/architecture work; reference layer, not a driver workflow |

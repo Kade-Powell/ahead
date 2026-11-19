@@ -1742,7 +1742,7 @@ fn context_for_message_with_focus(
     context
 }
 
-const VOICE_AGENT_SESSION_CONTEXT: &str = "The user is speaking with AHEAD in an active voice call. Use the current editor selection or caret as the referent for phrases such as ‘this code’. When the question concerns code, inspect the unsaved editor buffer with read_editor_buffer. For teaching workflows and questions about a specific code section, show the exact relevant range with present_code before explaining it, then use move_code_pointer to follow successive parts. Wait for the editor to confirm each highlight or pointer move before describing that location. Preserve the human caret. Do not use speak_text during a voice call; return a concise, verified explanation for the voice frontend to speak.";
+const VOICE_AGENT_SESSION_CONTEXT: &str = "The user is speaking with AHEAD in an active voice call. Use the current editor selection or caret as the referent for phrases such as ‘this code’. When the question concerns code, inspect the unsaved editor buffer with read_editor_buffer. When teaching from code or answering questions about a specific code section, show the exact relevant range with present_code before explaining it, then use move_code_pointer to follow successive parts. Wait for the editor to confirm each highlight or pointer move before describing that location. Preserve the human caret. Do not use speak_text during a voice call. Return a concise, verified explanation for the voice frontend to speak.";
 
 const MEMORY_REPLACEMENT_BEGIN: &str = "<!-- AHEAD MEMORY REPLACEMENT BEGIN -->";
 const MEMORY_REPLACEMENT_END: &str = "<!-- AHEAD MEMORY REPLACEMENT END -->";
@@ -1972,6 +1972,17 @@ fn render_agent_markdown(
     let message_id = message_id.to_string();
     TextView::markdown(id, SharedString::from(content.to_string()))
         .selectable(true)
+        .markdown_block_parser(crate::concept_explainer::parse_block)
+        .markdown_block_renderer(crate::concept_explainer::BLOCK, {
+            let message_id = message_id.clone();
+            move |node, _, _| {
+                crate::concept_explainer::render_block(
+                    node,
+                    &message_id,
+                    is_streaming,
+                )
+            }
+        })
         .code_block_actions(move |code_block, _, _| {
             let block_start = code_block.span.map_or(0, |span| span.start);
             let copy_selector =
@@ -3892,7 +3903,10 @@ impl SessionPanel {
                 continue;
             }
             let summary = if status == "complete" {
-                truncate_voice_result(&content, 460)
+                truncate_voice_result(
+                    crate::concept_explainer::spoken_answer(&content),
+                    460,
+                )
             } else {
                 format!(
                     "AHEAD's request ended with status {status}. Check the session conversation for details."
@@ -11181,7 +11195,10 @@ mod tests {
         );
     }
 
-    struct AgentMarkdownPreview;
+    struct AgentMarkdownPreview {
+        content: &'static str,
+        streaming: bool,
+    }
 
     impl gpui_kit::Render for AgentMarkdownPreview {
         fn render(
@@ -11191,8 +11208,8 @@ mod tests {
         ) -> impl gpui_kit::IntoElement {
             gpui_kit::div().child(super::render_agent_markdown(
                 "assistant",
-                "```rust\nfn main() {}\n```",
-                true,
+                self.content,
+                self.streaming,
             ))
         }
     }
@@ -11202,10 +11219,55 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.update(gpui_kit::component::init);
-        let (_, cx) = cx.add_window_view(|_, _| AgentMarkdownPreview);
+        let (_, cx) = cx.add_window_view(|_, _| AgentMarkdownPreview {
+            content: "```rust\nfn main() {}\n```",
+            streaming: true,
+        });
         cx.update(|window, cx| window.draw(cx).clear(cx));
 
         assert!(cx.debug_bounds("agent-code-copy-assistant-0").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn concept_explainer_opens_from_completed_chat_markdown(
+        cx: &mut TestAppContext,
+    ) {
+        const CONTENT: &str = r#"A queue keeps jobs in arrival order.
+
+```ahead-explainer
+{"title":"How a queue works","steps":[
+    {"title":"A job arrives","detail":"It goes to the back of the queue."},
+    {"title":"A worker is ready","detail":"It takes the oldest waiting job."}
+]}
+```"#;
+        cx.update(gpui_kit::component::init);
+        let (preview, window) = cx.add_window_view(|_, _| AgentMarkdownPreview {
+            content: CONTENT.trim_end_matches("```"),
+            streaming: true,
+        });
+        let selector = "open-explainer-assistant-38";
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(window.debug_bounds(selector).is_none());
+        assert!(window.opened_url().is_none());
+
+        window.update(|window, cx| {
+            preview.update(cx, |preview, cx| {
+                preview.content = CONTENT;
+                preview.streaming = false;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        let button = window.debug_bounds(selector).expect("browser action");
+        window.simulate_click(button.center(), Default::default());
+        let url = window.opened_url().expect("preview opened by the click");
+        let path = lsp_types::Url::parse(&url)
+            .expect("file URL")
+            .to_file_path()
+            .expect("local preview path");
+        let page = std::fs::read_to_string(path).expect("local preview is readable");
+        assert!(page.contains("<h1>How a queue works</h1>"));
+        assert!(page.contains("It takes the oldest waiting job."));
     }
 
     #[test]

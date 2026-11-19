@@ -31,6 +31,7 @@ Record new agreements here as the design conversation continues. Distinguish a u
 | W19 | Settled 2026-10-02; direct chat and shared editing implemented | An active AHEAD session may be shared from within that session. Its owner is the execution host and pays for agent model usage; other participants are clients of that host. A message with an `@` mention of another session participant is for people in the session and does not reach the agent. A message without a participant mention is sent to the agent under session role policy. A checked-in team manifest lists allowed GitHub accounts and default roles; the owner selects members for each session. |
 | W20 | Settled 2026-10-07; implementation in progress | Replace session dictation with a voice call started from the microphone position. Keep speech in the same AHEAD session and delegate engineering work to its existing agent. Prioritize conversation quality and support paid cloud and self-hosted GPU servers only; Mac-local model inference is out of scope. Choose the server model using benchmark evidence. Ending a call and cancelling coding work have separate lifecycles. See §6 and the [implementation plan](../plans/session-voice-calls.md). |
 | W21 | Recommended cloud route 2026-10-07; require live certification | Use OpenAI `gpt-live-1` with client delegation as the cloud route. Benchmark Realtime-Venus-Audio 9B against open-weight Qwen3-Omni-30B-A3B-Instruct for self-hosted GPU servers; Venus is a provisional evaluation candidate because its published evidence more directly covers full-duplex tool use. No self-hosted model is selected. Source contains separate vLLM-Omni Realtime duplex and experimental Realtime-Venus HTTP session adapters; neither establishes a qualified model or live delegation. Qwen compatibility is unverified. The hosted Alibaba `qwen-audio-3.0-realtime-plus` is not the self-hosted Qwen checkpoint. Keep the coding model independently selectable. The [implementation plan](../plans/session-voice-calls.md) records benchmark evidence and limitations, proposed call controls, serving requirements and acceptance checks. |
+| W22 | Agreed 2026-11-19 | Teach general concepts with self-contained visual examples when a walkthrough helps. The reader opens the first version from chat in their browser. |
 
 No diagram introduces per-edit approval cards. A human decision or instruction can be given naturally in text or speech; an already instructed action does not need another confirmation. External publication and execution remain within the actual instruction and runtime permissions.
 
@@ -447,6 +448,13 @@ code notes remain transient and serve a separate teaching purpose.
 
 Teaching tasks can use a small loop: **human prediction/explanation → verified visible example → agent hint or challenge → human experiment/explanation → evidence and next concept**. Ask a useful question when it develops understanding; answer straightforward factual questions directly. The former extension's exact word limits and mandatory quiz cadence are not automatically AHEAD requirements.
 
+General questions can use a self-contained example without looking at the
+workspace. In managed chat, `ahead-visual-explainer` provides a short answer and
+an optional set of ordered steps. AHEAD validates the steps and renders the
+browser preview using its own template when the reader selects **Open in
+browser**. The same skill works in teaching and assistance tasks.
+[Visual Explainer workflow reference](https://github.com/nicobailon/visual-explainer).
+
 Voice is an input/output channel for the same work, not a competing engineering authority. The speech frontend must not invent code observations or decisions while a different coding harness works. Keep visible, correctable transcripts; speak from verified context and acknowledge a visual change before claiming it is on screen. Preserve microphone input during speech and editing. Barge-in stops obsolete speech; it does not silently cancel a test or resume a paused program. “Stop talking,” “cancel that task” and “pause the program” are distinct intents; clarify an ambiguous “stop” when the target matters.
 
 Use a separate range highlight, agent pointer and debugger execution marker. Explicit “take me there” or opted-in follow mode can navigate; ordinary pointing never steals the insertion caret. Pause following when the user types and offer return to the previous location. Explain the same location in text for keyboard/screen-reader users. Do not use intrusive file banners.
@@ -584,6 +592,10 @@ Live shared conversation, participant membership and message audience remain
 private session database state on the host. An explicitly exported checkpoint
 may contain human-only messages; preserve their audience so importing or
 attaching that history never silently sends them to an agent.
+
+Visual walkthroughs travel with their conversation messages as structured
+steps. The local browser page is rendered on demand from those steps and can
+be reopened from session history.
 
 Built-in artifact templates live in `defaults/artifacts/`. A project may override
 a template by placing a file with the same name in `.ahead/templates/`; it need

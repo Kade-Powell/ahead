@@ -1502,7 +1502,12 @@ impl HarnessController {
         }
         if intent == TaskIntent::Teaching {
             prompt.push_str(
-                "[AHEAD teaching mode]\nExplain the code without editing files. Keep explanations grounded in verified code, leave experiments and implementation under the learner's control, and preserve the learner's caret.\n\n",
+                "[AHEAD teaching mode]\nTeach the requested concept without editing files. For general concepts, use self-contained examples without inspecting the workspace. Ground claims about this project in verified code or documents. Leave experiments and implementation under the learner's control, and preserve the learner's caret.\n\n",
+            );
+        }
+        if managed {
+            prompt.push_str(
+                "[AHEAD visual explanations]\nWhen available, use the ahead-visual-explainer skill if the user asks to see a concept visually or if a step-by-step visual would materially improve understanding. This also applies to questions unrelated to the workspace.\n\n",
             );
         }
         if !message_starts_with_command {
@@ -3621,6 +3626,7 @@ while IFS= read -r line; do :; done
                 assert!(prompt.contains("[AHEAD editor tools]"));
                 assert!(prompt.contains("present_code"));
                 assert!(prompt.contains("move_code_pointer"));
+                assert_eq!(prompt.contains("ahead-visual-explainer"), managed);
                 assert_eq!(
                     prompt.contains("[AHEAD workspace editing]"),
                     managed,

@@ -3,6 +3,7 @@
 pub mod app;
 pub mod code_panel;
 mod command_palette;
+mod concept_explainer;
 pub mod debug_bar;
 pub mod explorer_panel;
 pub mod extensions_panel;
