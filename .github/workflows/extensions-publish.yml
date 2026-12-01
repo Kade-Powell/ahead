@@ -17,10 +17,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Check out AHEAD
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -30,7 +30,7 @@ jobs:
           node -e 'const s=require("./extensions/sources.json"); const u=new URL(s.source_repository); if(u.protocol!=="https:"||u.hostname!=="github.com") throw new Error("source repository must be on GitHub over HTTPS"); console.log(`source_repository=${u.pathname.replace(/^\//,"").replace(/\.git$/,"")}`); console.log(`source_revision=${s.source_revision}`); console.log(`cli_revision=${s.zed_extension_cli_revision}`)' >> "$GITHUB_OUTPUT"
 
       - name: Check out pinned extension catalog/source repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ steps.pins.outputs.source_repository }}
           ref: ${{ steps.pins.outputs.source_revision }}
