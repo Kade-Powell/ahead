@@ -69,8 +69,7 @@ that cache root. Subsequent builds reuse the verified cache, including after
 restarting, reducing rebuild churn while agents or formatters touch several
 files. It watches all first-party workspace crates, including the separate
 agent graph store, skills, model-auth, runtime API and retained engine
-packages, plus the repo-owned `third_party/gpui-pre` patch. Shell-script
-changes are watched as well. On macOS, the watcher polls
+packages. Shell-script changes are watched as well. On macOS, the watcher polls
 once per second because native file events missed atomically replaced Rust
 sources in the local development checkout; this adds up to one second of event
 detection delay before the existing debounce. Its macOS dev bundle uses the
@@ -256,7 +255,7 @@ change. It also watches repository-level files embedded at compile time,
 including `.ahead/.gitignore`, the default settings/themes, and app icons. The
 watcher targets `.ahead/.gitignore` rather than the whole `.ahead` directory,
 so changing runtime session state does not trigger a rebuild. Language-extension
-host sources, WIT interfaces and the patched GPUI source are watched too. On
+host sources and WIT interfaces are watched too. On
 macOS, the private launch
 recipe builds the root `ahead` binary into a stable development bundle at
 `target/debug/macos/Ahead.app`, then runs that bundle's executable in the
@@ -403,9 +402,8 @@ shell, then requires process exit and the shutdown receipt within the same
 three-second bound. It catches the macOS PTY-drain stall during child reap.
 Normal-exit output retention is checked separately.
 `cargo test --locked --offline -p ahead-app --lib app::lifecycle_tests -- --test-threads=1`
-checks terminal close, recovery and Cancel routing through GPUI. Neither suite
-proves native window/quit behavior or debugger cleanup: DAP's `runInTerminal`
-currently uses the separate proxy terminal path.
+checks terminal close, recovery and Cancel routing through GPUI. Verify native
+window shutdown and debugger-owned terminal cleanup separately.
 
 `cargo test --locked --offline -p ahead-app --lib settings_lock_serializes_independent_writers`
 checks Settings lock exclusion and scope-exit release while a duplicate file
@@ -436,11 +434,13 @@ coalescing tests run 20 scheduler seeds. They use disposable settings and do
 not contact model providers or launch ACP agents.
 
 `node tests/dap-shutdown-smoke.mjs target/debug/ahead` checks debugger lifecycle
-on Unix with disposable mock adapters. It covers proxy shutdown after launch,
-stdin EOF during initialization, and enough stderr to require a live reader.
-No debugger installation, model access or real target program is needed. The
-previous executable fails these checks. The ownership fix has focused test
-coverage, but its rebuilt-app smoke replay remains in `TODO.md`. Run
+on Unix with disposable mock adapters. It checks that the first request uses
+[sequence number 1](https://github.com/microsoft/debug-adapter-protocol/blob/main/debugAdapterProtocol.json#L13-L17)
+and that absent launch options are omitted. It sends a debugpy extension
+event before initialization completes and checks both terminal launch
+settings. It also covers proxy shutdown
+after launch, stdin EOF during initialization and draining adapter stderr.
+No debugger installation, model access or target program is needed. Run
 `cargo test --locked --offline -p ahead-proxy --lib plugin::dap::tests -- --test-threads=1`
 for adapter ownership, stderr, EOF and initialization cleanup without building
 the UI executable. It also checks async/sync request expiry, late-reply
@@ -448,14 +448,9 @@ isolation, and direct-child exit while a descendant holds its pipe open.
 These checks do not establish debuggee or native UI behavior.
 The lifecycle regressions also cover Stop during stalled initialization,
 missing adapters, rejected launch/step requests, late step replies after a new
-breakpoint, and disconnect arguments followed by adapter reap. The new cases
-compiled on 2026-10-01, but disk-full linker failures prevented execution;
-rerun this filter and the full proxy suite once space is available.
-Later submission regressions cover old-generation launch/control requests,
-terminal requests queued after Stop, and async Continue/Pause errors. Those
-edits still need compiler and execution validation. A test-only
-`cargo rustc --locked --offline -p ahead-proxy --lib --profile test -- -C strip=symbols`
-attempt also ran out of disk space; it is not a validated workaround.
+breakpoint, and disconnect arguments followed by adapter reap. Additional
+regressions cover old-generation launch/control requests, terminal requests
+queued after Stop and async Continue/Pause errors.
 Failed fixtures are cleaned up
 only within their isolated process groups, and their event logs remain on disk.
 
@@ -467,14 +462,31 @@ a separate GPUI test. Both GPUI tests run 20 scheduler seeds. No adapter or
 debuggee is launched by these app tests. The proxy test
 `cargo test --locked --offline -p ahead-proxy --lib debugger_disconnect -- --test-threads=1`
 checks catalog ownership through disconnect cleanup and removal on the next
-launch. Typed adapter state/error notifications now drive the bar. Native
-startup, stop/restart, debuggee cleanup and the rebuilt-root smoke remain in
-`TODO.md`; injected notifications are not proof that those workflows work.
-The advertised `runInTerminal` capability is not implemented end to end:
-the editor currently ignores its notification, and the old command field is
-not serialized. The standalone shutdown fixture never requests a terminal,
-so passing it would not close this gap. The native terminal handoff and its
-cancellation tests are tracked separately in `TODO.md`.
+launch. Typed adapter state and error notifications drive the bar.
+
+For a live check, open a disposable copy of `tests/fixtures/editor-smoke`.
+Set the adapter and target paths in `.ahead/run.toml` for your system.
+For example, build the Rust fixture with `cargo build` and replace the
+paths below with the results of `xcrun --find lldb-dap`, the workspace
+path and the path to the resulting binary.
+
+```toml
+[[configurations]]
+name = "Debug smoke project"
+type = "lldb"
+debug-adapter = "/absolute/path/to/lldb-dap"
+cwd = "/absolute/path/to/editor-smoke"
+program = "/absolute/path/to/editor-smoke/target/debug/ahead-editor-smoke"
+run-in-terminal = false
+```
+
+AHEAD requests a terminal by default. If Xcode's LLDB reports a timeout
+waiting for the terminal launcher, `run-in-terminal = false` lets the
+adapter launch the program directly. This skips the integrated terminal
+for that configuration. Open `src/math.rs`, put the caret on `value * 2`
+and press F9. Start with F5. Check the selected frame and the local
+`value` (21), then step with F10 and continue with F5. Repeat with the
+terminal enabled to test the editor's PTY handoff separately.
 
 For the local ACP editor bridge, run
 `cargo test --locked --offline -p ahead-agent --lib acp_client::tests -- --test-threads=1`

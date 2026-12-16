@@ -528,17 +528,16 @@ fn mcp_server_policy(mode_id: &str, read_only: bool) -> McpServerPolicy {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+#[path = "../tests/support/cargo_profile.rs"]
+mod cargo_profile;
+
+#[cfg(any(test, feature = "test-support"))]
 fn test_sandbox_helper_executable(current_exe: PathBuf) -> Result<PathBuf> {
     // Dependent-crate tests do not compile this crate with cfg(test).
     // Cargo test binaries cannot reenter AHEAD's sandbox helper modes.
-    let Some(dependencies) = current_exe.parent().filter(|directory| {
-        directory.file_name() == Some(std::ffi::OsStr::new("deps"))
-    }) else {
+    let Some(profile) = cargo_profile::test_profile(&current_exe) else {
         return Ok(current_exe);
     };
-    let profile = dependencies
-        .parent()
-        .context("Cargo test executable has no profile directory")?;
     let helper = profile.join(format!("ahead{}", std::env::consts::EXE_SUFFIX));
     ensure!(
         helper.is_file(),
@@ -4401,6 +4400,8 @@ mod tests {
         let app = profile.join(format!("ahead{}", std::env::consts::EXE_SUFFIX));
         std::fs::File::create(&app)?;
         assert_eq!(test_sandbox_helper_executable(test_executable)?, app);
+        let nested = profile.join("build/ahead-agent/abc123/out/ahead_agent-test");
+        assert_eq!(test_sandbox_helper_executable(nested)?, app);
         assert_eq!(test_sandbox_helper_executable(app.clone())?, app);
         Ok(())
     }

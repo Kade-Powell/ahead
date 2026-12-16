@@ -462,6 +462,36 @@ pub struct SelectedCodeComment {
     pub source_sha256: String,
 }
 
+#[derive(Default)]
+struct CommentLocations {
+    snapshot: Option<Rope>,
+    ranges:
+        std::collections::HashMap<String, Option<ahead_rpc::ahead::DisplayRange>>,
+}
+
+impl CommentLocations {
+    fn locate(
+        &mut self,
+        snapshot: &Rope,
+        comment: &ahead_rpc::ahead::CodeComment,
+        resolve: impl FnOnce() -> Option<ahead_rpc::ahead::DisplayRange>,
+    ) -> Option<ahead_rpc::ahead::DisplayRange> {
+        // Programmatic buffer replacement can skip InputEvent::Change.
+        if !self.snapshot.as_ref().is_some_and(|previous| {
+            ropey::extra::esoterica::ropes_are_instances(previous, snapshot)
+        }) {
+            self.ranges.clear();
+            self.snapshot = Some(snapshot.clone());
+        }
+        if let Some(range) = self.ranges.get(&comment.id) {
+            return *range;
+        }
+        let range = resolve();
+        self.ranges.insert(comment.id.clone(), range);
+        range
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GitStateKey {
     path: std::path::PathBuf,
@@ -716,6 +746,7 @@ pub struct CodePanel {
     comment_session_id: Option<String>,
     comment_generation: u64,
     code_comments: Vec<ahead_rpc::ahead::CodeComment>,
+    comment_locations: CommentLocations,
     comment_popover_line: Option<u32>,
     comment_draft_target: Option<SelectedCodeComment>,
     comment_pending: bool,
@@ -804,6 +835,7 @@ pub struct CodePanel {
     signature_help: Option<lsp_types::SignatureHelp>,
     signature_help_position: Option<lsp_types::Position>,
     signature_request_id: u64,
+    signature_trigger_task: Option<Task<()>>,
     code_actions: Vec<LspCodeAction>,
     code_actions_position: Option<lsp_types::Position>,
     code_action_request_id: u64,
@@ -905,14 +937,20 @@ impl CodePanel {
             }) {
                 this.cancel_pending_inline();
             }
-            if this.ghost_offset.is_some_and(|offset| {
-                !this.editor.read(cx).selected_range().is_empty()
-                    || caret_byte_offset(
-                        &this.editor.read(cx).value(),
-                        cursor_position,
-                    ) != Some(offset)
-            }) {
-                this.clear_ghost_prediction();
+            if this.ghost_offset.is_some() && !this.ghost_matches_caret(cx) {
+                // GPUI can notify the cursor observer before the edit event
+                // has consumed the typed prefix of the prediction.
+                let panel = cx.weak_entity();
+                cx.defer(move |cx| {
+                    if let Some(panel) = panel.upgrade() {
+                        panel.update(cx, |panel, cx| {
+                            if !panel.ghost_matches_caret(cx) {
+                                panel.clear_ghost_prediction();
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
             }
             if this
                 .signature_help_position
@@ -967,7 +1005,14 @@ impl CodePanel {
                     {
                         let (text, selections) = {
                             let editor = this.editor.read(cx);
-                            (editor.value().to_string(), editor.selected_ranges())
+                            (
+                                editor.value().to_string(),
+                                editor
+                                    .selections()
+                                    .into_iter()
+                                    .map(|(range, _)| range)
+                                    .collect::<Vec<_>>(),
+                            )
                         };
                         let keep_snippet = if selections.len() > 1 {
                             snippet.update_after_multi_edit(text, selections)
@@ -1002,25 +1047,16 @@ impl CodePanel {
                         this.is_preview = false;
                     }
                     let position = this.cursor_position(cx);
-                    let mut line = text.slice_line(position.line as usize).to_string();
-                    if line.ends_with('\r') {
-                        line.pop();
-                    }
-                    let query = completion_prefix_range(
-                        &line,
-                        lsp_types::Position::new(0, position.character),
-                    )
-                        .and_then(|range| line.get(range))
-                        .unwrap_or_default();
+                    let caret = this.editor.read(cx).cursor();
                     let reuse_completion_cache = !suppress_completion
                         && this.completion_cache.as_ref().is_some_and(|cache| {
-                        completion_cache_matches(
-                            cache,
-                            &this.proxy_path(),
-                            position,
-                            query,
-                        )
-                    });
+                            completion_cache_matches(
+                                cache,
+                                &this.proxy_path(),
+                                position,
+                                &rope_completion_query(&text, caret),
+                            )
+                        });
                     if !reuse_completion_cache {
                         this.completion_cache = None;
                     }
@@ -1046,38 +1082,19 @@ impl CodePanel {
                             && this.shared_conflict.is_none()
                             && this.shared_session_id.is_none()
                         {
-                            let position = this.cursor_position(cx);
-                            let should_request_signature_help =
-                                has_unclosed_parenthesis_before_cursor(
-                                    this.editor.read(cx).text(), position,
+                            let should_complete =
+                                text.chars_at(caret).reversed().next().is_some_and(
+                                    |character| {
+                                        character.is_alphanumeric()
+                                            || matches!(character, '_' | ':' | '.')
+                                    },
                                 );
-                            let should_complete = rope_caret_byte_offset(&text, position)
-                                .and_then(|offset| text.chars_at(offset).reversed().next())
-                                .is_some_and(|character| {
-                                    character.is_alphanumeric()
-                                        || matches!(character, '_' | ':' | '.')
-                                });
-                            proxy.update_editor_rope(this.proxy_path(), text.clone());
-                            let generation = this.request_generation;
+                            proxy
+                                .update_editor_rope(this.proxy_path(), text.clone());
                             if should_complete && !suppress_completion {
                                 this.request_proxy_completions(cx, false);
                             }
-                            if should_request_signature_help {
-                                cx.spawn(async move |this, cx| {
-                                    cx.background_executor()
-                                        .timer(Duration::from_millis(180))
-                                        .await;
-                                    let _ = this.update(cx, |this, cx| {
-                                        if this.request_generation != generation
-                                            || this.cursor_position(cx) != position
-                                        {
-                                            return;
-                                        }
-                                        this.request_signature_help_after_content_change(cx);
-                                    });
-                                })
-                                .detach();
-                            }
+                            this.schedule_signature_help(position, cx);
                         }
                         this.schedule_semantic_tokens(cx);
                         this.schedule_extension_syntax(cx);
@@ -1090,7 +1107,10 @@ impl CodePanel {
                         let ghost = this.ghost_text.take();
                         let start = this.ghost_offset.take();
                         if let (Some(ghost), Some(start)) = (ghost, start) {
-                            let caret = rope_caret_byte_offset(&text, this.cursor_position(cx));
+                            let caret = rope_caret_byte_offset(
+                                &text,
+                                this.cursor_position(cx),
+                            );
                             let rest = caret.and_then(|caret| {
                                 if caret < start {
                                     return None;
@@ -1136,6 +1156,7 @@ impl CodePanel {
             comment_session_id: None,
             comment_generation: 0,
             code_comments: Vec::new(),
+            comment_locations: CommentLocations::default(),
             comment_popover_line: None,
             comment_draft_target: None,
             comment_pending: false,
@@ -1218,6 +1239,7 @@ impl CodePanel {
             signature_help: None,
             signature_help_position: None,
             signature_request_id: 0,
+            signature_trigger_task: None,
             code_actions: Vec::new(),
             code_actions_position: None,
             code_action_request_id: 0,
@@ -2807,19 +2829,37 @@ impl CodePanel {
     }
 
     pub fn selected_code_comment(&self, cx: &App) -> Option<SelectedCodeComment> {
-        let context = self.turn_context(cx)?;
-        let range = context.selection?;
-        let selection = self.editor.read(cx).selected_range();
-        let quote = context.file_content.get(selection)?.to_string();
+        let range = self.selected_context_range(cx)?;
+        let editor = self.editor.read(cx);
+        let source = editor.text().to_string();
+        let quote = source.get(editor.selected_range())?.to_string();
+        let path = std::path::Path::new(&self.file_path);
         Some(SelectedCodeComment {
-            path: context.active_path,
+            path: path
+                .strip_prefix(&self.workspace)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned(),
             range,
             quote,
-            source_sha256: format!(
-                "{:x}",
-                sha2::Sha256::digest(context.file_content.as_bytes())
-            ),
+            source_sha256: format!("{:x}", sha2::Sha256::digest(source.as_bytes())),
         })
+    }
+
+    fn comment_on_selection(
+        &mut self,
+        session_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.expanded_hunk_start.is_none()
+            && let Some(target) = self.selected_code_comment(cx)
+        {
+            self.begin_code_comment(target, session_id, window, cx);
+        } else {
+            self.status = "Select code to add a comment".into();
+            cx.notify();
+        }
     }
 
     pub(crate) fn set_session_panel(
@@ -2868,6 +2908,7 @@ impl CodePanel {
             .collect();
         self.comment_session_id = session_id;
         self.code_comments = comments;
+        self.comment_locations = CommentLocations::default();
         cx.notify();
     }
 
@@ -2999,6 +3040,7 @@ impl CodePanel {
                 code.comment_pending = false;
                 match result {
                     Ok(comment) => {
+                        code.comment_locations.ranges.remove(&comment.id);
                         if let Some(existing) = code
                             .code_comments
                             .iter_mut()
@@ -3791,7 +3833,7 @@ impl CodePanel {
             return;
         };
         let path = self.proxy_path();
-        let text_len = self.editor.read(cx).value().len();
+        let text_len = self.editor.read(cx).text().len();
         let trace = extension_syntax_trace_enabled();
         let receiver = proxy.extension_syntax(path.clone());
         cx.spawn(async move |this, cx| {
@@ -3932,7 +3974,7 @@ impl CodePanel {
             return;
         };
         let path = self.proxy_path();
-        let text_len = self.editor.read(cx).value().len();
+        let text_len = self.editor.read(cx).text().len();
         let receiver = proxy.semantic_tokens(path.clone());
         cx.spawn(async move |this, cx| {
             let response = cx
@@ -3997,23 +4039,9 @@ impl CodePanel {
         self.completion_request_id = self.completion_request_id.wrapping_add(1);
         let request_id = self.completion_request_id;
         let request_path = path.clone();
-        let mut prefix = self
-            .editor
-            .read(cx)
-            .text()
-            .slice_line(pos.line as usize)
-            .to_string();
-        if prefix.ends_with('\r') {
-            prefix.pop();
-        }
-        let query = completion_prefix_range(
-            &prefix,
-            lsp_types::Position::new(0, pos.character),
-        )
-        .and_then(|range| prefix.get(range))
-        .unwrap_or_default()
-        .to_owned();
-        let source = self.editor.read(cx).text().clone();
+        let editor = self.editor.read(cx);
+        let query = rope_completion_query(editor.text(), editor.cursor());
+        let source = editor.text().clone();
         if let Some(batch) = self
             .completion_cache
             .as_ref()
@@ -4060,6 +4088,10 @@ impl CodePanel {
             })
             .detach();
             return;
+        }
+        let mut prefix = source.slice_line(pos.line as usize).to_string();
+        if prefix.ends_with('\r') {
+            prefix.pop();
         }
         let (proxy_request_id, rx) = proxy.request_completions(path, pos, prefix);
         self.pending_proxy_completion_request = Some(proxy_request_id);
@@ -4402,6 +4434,7 @@ impl CodePanel {
 
     fn invalidate_editor_requests(&mut self) {
         self.cancel_pending_inline();
+        self.signature_trigger_task = None;
         self.pending_completion_after_server_start = None;
         self.request_generation = self.request_generation.wrapping_add(1);
         if let (Some(proxy), Some(request_id)) = (
@@ -4820,15 +4853,15 @@ impl CodePanel {
         })
     }
 
+    fn ghost_matches_caret(&self, cx: &App) -> bool {
+        self.editor.read(cx).selected_range().is_empty()
+            && self
+                .ghost_offset
+                .is_none_or(|offset| self.editor.read(cx).cursor() == offset)
+    }
+
     fn ghost_is_current_at_caret(&self, cx: &App) -> bool {
-        self.ghost_context_is_current(cx)
-            && self.editor.read(cx).selected_range().is_empty()
-            && self.ghost_offset.is_none_or(|offset| {
-                caret_byte_offset(
-                    &self.editor.read(cx).value(),
-                    self.cursor_position(cx),
-                ) == Some(offset)
-            })
+        self.ghost_matches_caret(cx) && self.ghost_context_is_current(cx)
     }
 
     pub fn accept_ghost_text(
@@ -5186,7 +5219,10 @@ impl CodePanel {
             self.editor.update(cx, |editor, cx| {
                 editor.set_selected_range(edit_range, cx);
                 editor.replace(replacement, window, cx);
-                editor.set_selected_ranges(selections, cx);
+                editor.set_selections(
+                    selections.into_iter().map(|range| (range, false)).collect(),
+                    cx,
+                );
             });
             self.snippet_session = snippet_session;
             self.invalidate_editor_requests();
@@ -5290,7 +5326,10 @@ impl CodePanel {
         let is_final = session.active_is_final();
         let ranges = session.active_ranges();
         self.editor.update(cx, |editor, cx| {
-            editor.set_selected_ranges(ranges, cx);
+            editor.set_selections(
+                ranges.into_iter().map(|range| (range, false)).collect(),
+                cx,
+            );
         });
         self.snippet_session = (!is_final).then_some(session);
         cx.notify();
@@ -5329,9 +5368,15 @@ impl CodePanel {
         }
         self.suppress_completion_for_next_edit = true;
         self.editor.update(cx, |editor, cx| {
-            editor.set_selected_ranges(old_range, cx);
+            editor.set_selections(
+                old_range.into_iter().map(|range| (range, false)).collect(),
+                cx,
+            );
             editor.replace(replacement, window, cx);
-            editor.set_selected_ranges(new_range, cx);
+            editor.set_selections(
+                new_range.into_iter().map(|range| (range, false)).collect(),
+                cx,
+            );
         });
         self.snippet_session = Some(session);
         cx.notify();
@@ -5850,6 +5895,44 @@ impl CodePanel {
             Ok::<(), anyhow::Error>(())
         })
         .detach_and_log_err(cx);
+    }
+
+    fn schedule_signature_help(
+        &mut self,
+        position: lsp_types::Position,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.request_generation;
+        let request_id = self.signature_request_id;
+        self.signature_trigger_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let is_current = |panel: &Self, cx: &App| {
+                panel.request_generation == generation
+                    && panel.signature_request_id == request_id
+                    && panel.cursor_position(cx) == position
+            };
+            let Ok(Some(snapshot)) = this.read_with(cx, |panel, cx| {
+                is_current(panel, cx).then(|| panel.editor.read(cx).text().clone())
+            }) else {
+                return;
+            };
+            // A balanced file can require scanning all the way back to byte zero.
+            if cx
+                .background_spawn(async move {
+                    has_unclosed_parenthesis_before_cursor(&snapshot, position)
+                })
+                .await
+            {
+                this.update(cx, |panel, cx| {
+                    if is_current(panel, cx) {
+                        panel.request_signature_help_after_content_change(cx);
+                    }
+                })
+                .log_err();
+            }
+        }));
     }
 
     fn request_signature_help(&mut self, cx: &mut Context<Self>) {
@@ -6623,6 +6706,17 @@ fn lsp_cursor_position(
     }
 }
 
+fn rope_completion_query(text: &Rope, caret: usize) -> String {
+    let mut start = caret;
+    for character in text.chars_at(caret).reversed() {
+        if !character.is_alphanumeric() && !matches!(character, '_' | '$') {
+            break;
+        }
+        start -= character.len_utf8();
+    }
+    text.slice(start..caret).to_string()
+}
+
 fn completion_prefix_range(
     text: &str,
     position: lsp_types::Position,
@@ -7270,23 +7364,6 @@ fn unique_quote_range(
     Ok((start, start + quote.len()))
 }
 
-fn display_position_utf16(
-    text: &str,
-    position: gpui_kit::base::input::Position,
-) -> ahead_rpc::ahead::DisplayPosition {
-    ahead_rpc::ahead::DisplayPosition {
-        line: position.line,
-        col: text
-            .split('\n')
-            .nth(position.line as usize)
-            .unwrap_or_default()
-            .chars()
-            .take(position.character as usize)
-            .map(|character| character.len_utf16() as u32)
-            .sum(),
-    }
-}
-
 fn display_position_utf16_rope(
     text: &Rope,
     position: gpui_kit::base::input::Position,
@@ -7330,19 +7407,23 @@ pub(crate) fn current_comment_range(
     comment: &ahead_rpc::ahead::CodeComment,
     text: &str,
 ) -> Option<ahead_rpc::ahead::DisplayRange> {
-    use ahead_rpc::ahead::DisplayRange;
     if format!("{:x}", sha2::Sha256::digest(text.as_bytes()))
         == comment.source_sha256
     {
         return Some(comment.range);
     }
+    relocated_comment_range(comment, text, &Rope::from(text))
+}
+
+fn relocated_comment_range(
+    comment: &ahead_rpc::ahead::CodeComment,
+    text: &str,
+    rope: &Rope,
+) -> Option<ahead_rpc::ahead::DisplayRange> {
     let (start, end) = unique_quote_range(text, &comment.quote).ok()?;
-    let rope = Rope::from(text);
-    let start = rope.offset_to_position(start);
-    let end = rope.offset_to_position(end);
-    Some(DisplayRange {
-        start: display_position_utf16(text, start),
-        end: display_position_utf16(text, end),
+    Some(ahead_rpc::ahead::DisplayRange {
+        start: display_position_utf16_rope(rope, rope.offset_to_position(start)),
+        end: display_position_utf16_rope(rope, rope.offset_to_position(end)),
     })
 }
 
@@ -7623,14 +7704,7 @@ impl Render for CodePanel {
             .as_ref()
             .map(|proxy| agent_anchor_lines(&proxy.anchors_for(&self.proxy_path())))
             .unwrap_or_default();
-        let (
-            line_count,
-            line_height,
-            gutter_rows,
-            scroll_offset,
-            editor_text,
-            selected_range,
-        ) = {
+        let (line_height, gutter_rows, scroll_offset, snapshot, selected_range) = {
             let editor_state = self.editor.read(cx);
             let line_count = editor_state.text().lines_len().max(1);
             let line_height = editor_state.line_height().unwrap_or(px(16.));
@@ -7644,14 +7718,19 @@ impl Render for CodePanel {
                 initial_visible_rows,
             );
             (
-                line_count,
                 line_height,
                 gutter_rows,
                 editor_state.scroll_offset(),
-                editor_state.text().to_string(),
+                editor_state.text().clone(),
                 editor_state.selected_range(),
             )
         };
+        // Ordinary redraws only need indexed rope reads. Share a contiguous
+        // copy when a quote search or an expanded diff actually needs one.
+        let editor_text = std::cell::LazyCell::new(|| snapshot.to_string());
+        let source_hash = std::cell::LazyCell::new(|| {
+            format!("{:x}", sha2::Sha256::digest(editor_text.as_bytes()))
+        });
         let comment_path = std::path::Path::new(&self.file_path)
             .strip_prefix(&self.workspace)
             .unwrap_or_else(|_| std::path::Path::new(&self.file_path))
@@ -7669,8 +7748,15 @@ impl Render for CodePanel {
                     && comment.path == comment_path
             })
             .filter_map(|comment| {
-                current_comment_range(comment, &editor_text)
-                    .map(|range| (comment, range))
+                let range =
+                    self.comment_locations.locate(&snapshot, comment, || {
+                        if *source_hash == comment.source_sha256 {
+                            Some(comment.range)
+                        } else {
+                            relocated_comment_range(comment, &editor_text, &snapshot)
+                        }
+                    })?;
+                Some((comment, range))
             })
             .collect();
         for (_, range) in &located_comments {
@@ -7683,16 +7769,19 @@ impl Render for CodePanel {
                     1
                 },
             );
-            for line in start..=end.min(line_count as u32) {
+            for line in start.max(gutter_rows.start as u32 + 1)
+                ..=end.min(gutter_rows.end as u32)
+            {
                 comment_ranges.insert(line);
             }
             comment_ends.insert(end);
         }
-        let selected_comment_target = self
+        let selected_comment_line = self
             .expanded_hunk_start
             .is_none()
-            .then(|| self.selected_code_comment(cx))
-            .flatten();
+            .then(|| self.selected_context_range(cx))
+            .flatten()
+            .map(|range| range.start.line + 1);
         let visible_comments = self.comment_popover_line.map(|line| {
             let comments = located_comments
                 .iter()
@@ -7705,8 +7794,13 @@ impl Render for CodePanel {
             .presentation_decorations
             .get_ranges(cx)
             .first()
-            .and_then(|range| editor_text.get(..range.start))
-            .map(|prefix| prefix.bytes().filter(|byte| *byte == b'\n').count() + 1);
+            .filter(|range| {
+                range.start <= snapshot.len()
+                    && snapshot.is_char_boundary(range.start)
+            })
+            .map(|range| {
+                snapshot.byte_to_line_idx(range.start, ropey::LineType::LF) + 1
+            });
         let pointer_line = presentation_gutter_line(self.presentation.as_ref());
         let pointer_range = self
             .presentation
@@ -7758,13 +7852,8 @@ impl Render for CodePanel {
         let cursor_position = self.cursor_position(cx);
         let completion_query = self
             .show_completions
-            .then(|| {
-                completion_prefix_range(&editor_text, cursor_position)
-                    .and_then(|range| editor_text.get(range))
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default()
-            .to_owned();
+            .then(|| rope_completion_query(&snapshot, self.editor.read(cx).cursor()))
+            .unwrap_or_default();
         self.active_line = cursor_position.line + 1;
         let active_column = cursor_position.character + 1;
         let snippet_has_active_selection =
@@ -7866,7 +7955,7 @@ impl Render for CodePanel {
             })
             .flatten();
         let inline_blame_range = inline_blame
-            .and_then(|_| line_end_offset(&editor_text, self.active_line))
+            .and_then(|_| line_end_offset(&snapshot, self.active_line))
             .map(|offset| offset..offset);
         let inline_blame_text = inline_blame.map(inline_blame_label);
         let inline_blame_details = inline_blame.map(blame_label);
@@ -8128,31 +8217,15 @@ impl Render for CodePanel {
                                         .accessibility_label(
                                             "Add comment to selected code",
                                         )
-                                        .tooltip(if selected_comment_target.is_none() {
+                                        .tooltip(if selected_comment_line.is_none() {
                                             "Select code to add a comment"
                                         } else {
                                             "Add comment to selected code"
                                         })
                                         .on_click(cx.listener({
-                                            let target =
-                                                selected_comment_target.clone();
+                                            let session_id = self.comment_session_id.clone();
                                             move |this: &mut Self, _, window, cx| {
-                                                if let Some(target) = target.clone() {
-                                                    let session_id = this
-                                                        .comment_session_id
-                                                        .clone();
-                                                    this.begin_code_comment(
-                                                        target,
-                                                        session_id,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                } else {
-                                                    this.status =
-                                                        "Select code to add a comment"
-                                                            .into();
-                                                    cx.notify();
-                                                }
+                                                this.comment_on_selection(session_id.clone(), window, cx);
                                             }
                                         })),
                                 )
@@ -8437,18 +8510,9 @@ impl Render for CodePanel {
                                         let has_comment_range = comment_ranges.contains(&ln);
                                         let is_comment_end = comment_ends.contains(&ln);
                                         let has_comment_action = comment_count > 0;
-                                        let add_comment_target = selected_comment_target
-                                            .clone()
-                                            .filter(|target| {
-                                                target.range.start.line + 1 == ln
-                                            })
-                                            .filter(|_| {
-                                                self.comment_session_id.is_some()
-                                                    && self.proxy.is_some()
-                                            });
-                                        let has_add_comment_action =
-                                            add_comment_target.is_some();
-                                        let comment_session_id = self.comment_session_id.clone();
+                                        let has_add_comment_action = selected_comment_line == Some(ln)
+                                            && self.comment_session_id.is_some()
+                                            && self.proxy.is_some();
                                         let show_breakpoint_preview =
                                             self.hovered_breakpoint_line == Some(ln)
                                                 && !is_bp
@@ -8585,7 +8649,9 @@ impl Render for CodePanel {
                                                         this.active_line = ln;
                                                         cx.notify();
                                                     }))))
-                                                    .when_some(add_comment_target, |slot, target| slot.child(
+                                                    .when(has_add_comment_action, |slot| {
+                                                        let comment_session_id = self.comment_session_id.clone();
+                                                        slot.child(
                                                         Button::new(("add-comment-marker", ln as usize))
                                                             .debug_selector(move || format!("add-comment-marker-{ln}"))
                                                             .custom(comment_marker_style)
@@ -8615,14 +8681,13 @@ impl Render for CodePanel {
                                                             .accessibility_label("Add comment to selected code")
                                                             .tooltip("Add comment to selected code")
                                                             .on_click(cx.listener(move |this: &mut Self, _, window, cx| {
-                                                                this.begin_code_comment(
-                                                                    target.clone(),
+                                                                this.comment_on_selection(
                                                                     comment_session_id.clone(),
                                                                     window,
                                                                     cx,
                                                                 );
                                                             }))
-                                                    ))
+                                                    )})
                                                     .when(comment_count > 0 && !has_add_comment_action, |slot| slot.child(
                                                         Button::new(("comment-marker", ln as usize))
                                                             .debug_selector(move || format!("comment-marker-{ln}"))
@@ -9711,15 +9776,17 @@ fn blame_label(hunk: &BlameHunk) -> String {
     )
 }
 
-fn line_end_offset(text: &str, line: u32) -> Option<usize> {
-    let mut offset = 0;
-    for (index, content) in text.split('\n').enumerate() {
-        if index + 1 == line as usize {
-            return Some(offset + content.len());
-        }
-        offset += content.len() + 1;
+fn line_end_offset(text: &Rope, line: u32) -> Option<usize> {
+    let line = line as usize;
+    let count = text.len_lines(ropey::LineType::LF);
+    if line == 0 || line > count {
+        return None;
     }
-    None
+    if line == count {
+        return Some(text.len());
+    }
+    text.line_to_byte_idx(line, ropey::LineType::LF)
+        .checked_sub(1)
 }
 
 fn visible_gutter_rows(
@@ -12667,6 +12734,22 @@ mod tests {
             resolved_by: None,
         };
         assert_eq!(current_comment_range(&comment, source), Some(comment.range));
+        let mut locations = super::CommentLocations::default();
+        let original = ropey::Rope::from(source);
+        assert_eq!(
+            locations.locate(&original, &comment, || Some(comment.range)),
+            Some(comment.range)
+        );
+        assert_eq!(
+            locations.locate(&original.clone(), &comment, || None),
+            Some(comment.range)
+        );
+        let changed = ropey::Rope::from(source.replace("selected", "renamed_"));
+        assert_eq!(locations.locate(&changed, &comment, || None), None);
+        assert_eq!(
+            locations.locate(&changed, &comment, || Some(comment.range)),
+            None
+        );
         assert_eq!(
             current_comment_range(&comment, "// moved\nfn selected() {}\n")
                 .map(|range| range.start),
@@ -16655,12 +16738,42 @@ mod tests {
     }
 
     #[test]
+    fn rope_completion_matches_utf16_queries_across_chunks_and_lines() {
+        let source = format!(
+            "{}🦀.éclair_42$\r\nnext\n",
+            "fn test() {}\r\n".repeat(4_000)
+        );
+        let text = super::Rope::from(source.as_str());
+        for (line, column, expected) in [
+            (4_000, 2, ""),
+            (4_000, 3, ""),
+            (4_000, 9, "éclair"),
+            (4_000, 13, "éclair_42$"),
+            (4_001, 4, "next"),
+            (4_002, 0, ""),
+        ] {
+            let position = lsp_types::Position::new(line, column);
+            let caret =
+                super::rope_caret_byte_offset(&text, position).expect("valid caret");
+            assert_eq!(super::rope_completion_query(&text, caret), expected);
+            let range = super::completion_prefix_range(&source, position)
+                .expect("valid prefix");
+            assert_eq!(source.get(range), Some(expected));
+        }
+    }
+
+    #[test]
     fn inline_blame_tracks_line_end_and_relative_author_time() {
-        assert_eq!(super::line_end_offset("αβ\nlast\n", 1), Some(4));
-        assert_eq!(super::line_end_offset("αβ\nlast\n", 2), Some(9));
-        assert_eq!(super::line_end_offset("αβ\nlast\n", 3), Some(10));
-        assert_eq!(super::line_end_offset("", 1), Some(0));
-        assert_eq!(super::line_end_offset("a", 2), None);
+        let text = super::Rope::from("αβ\nlast\n");
+        assert_eq!(super::line_end_offset(&text, 0), None);
+        assert_eq!(super::line_end_offset(&text, 1), Some(4));
+        assert_eq!(super::line_end_offset(&text, 2), Some(9));
+        assert_eq!(super::line_end_offset(&text, 3), Some(10));
+        assert_eq!(super::line_end_offset(&text, 4), None);
+        assert_eq!(super::line_end_offset(&super::Rope::new(), 1), Some(0));
+        let crlf = super::Rope::from("🦀\r\nlast");
+        assert_eq!(super::line_end_offset(&crlf, 1), Some(5));
+        assert_eq!(super::line_end_offset(&crlf, 2), Some(10));
         assert_eq!(super::relative_blame_time(100, 100), "just now");
         assert_eq!(super::relative_blame_time(100, 3_700), "1 hour ago");
         assert_eq!(super::relative_blame_time(100, 7_300), "2 hours ago");

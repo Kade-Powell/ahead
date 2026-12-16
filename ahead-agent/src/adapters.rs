@@ -2891,21 +2891,20 @@ mod tests {
             .context("refreshing the live ACP registry")?;
         let registry_body =
             read_registry_bytes(open_registry_cache(&registry_path)?)?;
-        let registry: RegistryIndex = serde_json::from_slice(&registry_body)
-            .context("parsing ACP registry")?;
+        let registry = load_registry(&registry_storage)?;
         for supported in SUPPORTED_AGENTS {
-            let package = registry
-                .agents
+            let distribution = registry
                 .iter()
                 .find(|entry| entry.id == supported.id)
-                .and_then(|entry| entry.distribution.npx.as_ref())
-                .map(|npx| &npx.package)
+                .and_then(|entry| entry.adapter.as_ref())
                 .with_context(|| {
-                    format!("{} has no live registry npm distribution", supported.id)
+                    format!(
+                        "{} has no compatible live registry distribution",
+                        supported.id
+                    )
                 })?;
             tracing::info!(
                 agent = %supported.display_name,
-                %package,
                 "installing live registry package"
             );
             let root = temporary.path().join(supported.id);
@@ -2930,14 +2929,21 @@ mod tests {
                 &storage,
                 &user_agents_dir,
             )?;
-            let provenance: InstallProvenance = serde_json::from_slice(&fs::read(
-                storage
-                    .join("registry/npx")
-                    .join(sanitize_path_component(supported.id))
-                    .join("installed.json"),
-            )?)?;
+            let id = sanitize_path_component(supported.id);
+            let installed = match distribution {
+                RegistryAdapter::Npx(adapter) => installed_npx_executable(
+                    &storage.join("registry/npx").join(id),
+                    &adapter.package,
+                )?
+                .is_some(),
+                RegistryAdapter::Binary(adapter) => installed_binary_executable(
+                    &storage.join("registry/binary").join(id),
+                    adapter,
+                )?
+                .is_some(),
+            };
             ensure!(
-                provenance.package_spec == *package,
+                installed,
                 "{} did not install its live registry package",
                 supported.display_name
             );

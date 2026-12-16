@@ -5279,6 +5279,7 @@ fn default_debug_configs() -> Vec<RunDebugConfig> {
             ty: Some("lldb".into()),
             debug_adapter: Some(default_debug_adapter()),
             debug_adapter_args: None,
+            run_in_terminal: None,
             name: "Debug current target".into(),
             program: "target/debug/ahead".into(),
             args: None,
@@ -5293,6 +5294,7 @@ fn default_debug_configs() -> Vec<RunDebugConfig> {
             ty: Some("lldb".into()),
             debug_adapter: Some(default_debug_adapter()),
             debug_adapter_args: None,
+            run_in_terminal: None,
             name: "Debug tests".into(),
             program: "cargo".into(),
             args: Some(vec!["test".into(), "-p".into(), "ahead-app".into()]),
@@ -7779,6 +7781,7 @@ name = "Python main"
 type = "python"
 debug-adapter = "python"
 debug-adapter-args = ["-m", "debugpy.adapter"]
+run-in-terminal = false
 program = "main.py"
 args = ["--verbose"]
 cwd = "."
@@ -7805,6 +7808,7 @@ program = "tests/run.mjs"
             Some(&expected_adapter_args)
         );
         assert_eq!(configs[0].program, "main.py");
+        assert_eq!(configs[0].run_in_terminal, Some(false));
         assert_eq!(
             configs[0]
                 .env
@@ -7814,6 +7818,7 @@ program = "tests/run.mjs"
             Some("test")
         );
         assert_eq!(configs[1].name, "Node tests");
+        assert_eq!(configs[1].run_in_terminal, None);
     }
 
     #[test]

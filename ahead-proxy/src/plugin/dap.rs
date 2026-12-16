@@ -40,6 +40,58 @@ use super::{
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn decode_message(message: &str) -> serde_json::Result<Option<DapPayload>> {
+    match serde_json::from_str(message) {
+        Ok(payload) => Ok(Some(payload)),
+        Err(error) if error.is_data() => {
+            // Adapters can add notifications such as debugpySockets. Never drop
+            // a request, response or lifecycle event on a schema mismatch.
+            let envelope: Value = serde_json::from_str(message)?;
+            if envelope.get("type").and_then(Value::as_str) == Some("event")
+                && let Some(event) = envelope.get("event").and_then(Value::as_str)
+                && !matches!(
+                    event,
+                    "" | "initialized"
+                        | "stopped"
+                        | "continued"
+                        | "exited"
+                        | "terminated"
+                )
+            {
+                tracing::debug!(event, "ignoring unsupported debugger notification");
+                return Ok(None);
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn decode_response<R: Request>(
+    response: DapResponse,
+) -> Result<R::Result, RpcError> {
+    if !response.success {
+        let message = response
+            .message
+            .filter(|message| !message.trim().is_empty())
+            .or_else(|| {
+                response
+                    .body
+                    .as_ref()?
+                    .pointer("/error/format")?
+                    .as_str()
+                    .filter(|message| !message.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| format!("adapter rejected {}", R::COMMAND));
+        return Err(RpcError { code: 0, message });
+    }
+    serde_json::from_value(response.body.into()).map_err(|error| RpcError {
+        code: 0,
+        message: error.to_string(),
+    })
+}
+
 pub struct DapClient {
     plugin_rpc: PluginCatalogRpcHandler,
     pub(crate) dap_rpc: DapRpcHandler,
@@ -672,7 +724,7 @@ impl DapRpcHandler {
             rpc_tx,
             terminal_response_tx,
             terminal_response_rx,
-            seq_counter: Arc::new(AtomicU64::new(0)),
+            seq_counter: Arc::new(AtomicU64::new(1)),
             server_pending: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -924,25 +976,7 @@ impl DapRpcHandler {
             Instant::now() + REQUEST_TIMEOUT,
             ResponseHandler::Callback(Box::new(
                 |result: Result<DapResponse, RpcError>| {
-                    let result = match result {
-                        Ok(resp) => {
-                            if resp.success {
-                                serde_json::from_value(resp.body.into()).map_err(
-                                    |e| RpcError {
-                                        code: 0,
-                                        message: e.to_string(),
-                                    },
-                                )
-                            } else {
-                                Err(RpcError {
-                                    code: 0,
-                                    message: resp.message.unwrap_or_default(),
-                                })
-                            }
-                        }
-                        Err(e) => Err(e),
-                    };
-                    Box::new(f).call(result);
+                    Box::new(f).call(result.and_then(decode_response::<R>));
                 },
             )),
         );
@@ -998,19 +1032,7 @@ impl DapRpcHandler {
                 },
             }
         })??;
-        if resp.success {
-            let resp: R::Result =
-                serde_json::from_value(resp.body.into()).map_err(|e| RpcError {
-                    code: 0,
-                    message: e.to_string(),
-                })?;
-            Ok(resp)
-        } else {
-            Err(RpcError {
-                code: 0,
-                message: resp.message.unwrap_or_default(),
-            })
-        }
+        decode_response::<R>(resp)
     }
 
     fn request_common<R: Request>(
@@ -1020,8 +1042,8 @@ impl DapRpcHandler {
         deadline: Instant,
         rh: ResponseHandler<DapResponse, RpcError>,
     ) -> Option<u64> {
-        let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed);
         let arguments = match serde_json::to_value(arguments) {
+            Ok(Value::Null) => serde_json::json!({}),
             Ok(arguments) => arguments,
             Err(error) => {
                 rh.invoke(Err(RpcError {
@@ -1043,6 +1065,7 @@ impl DapRpcHandler {
             }));
             return None;
         };
+        let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed);
         self.server_pending.lock().insert(
             seq,
             PendingRequest {
@@ -1090,7 +1113,9 @@ impl DapRpcHandler {
         if generation != self.generation.load(Ordering::Acquire) {
             return Ok(());
         }
-        let payload = serde_json::from_str::<DapPayload>(message_str)?;
+        let Some(payload) = decode_message(message_str)? else {
+            return Ok(());
+        };
         match payload {
             DapPayload::Request(req) => {
                 if let Err(err) =
@@ -1125,13 +1150,17 @@ impl DapRpcHandler {
     }
 
     fn launch(&self, config: &RunDebugConfig, generation: u64) -> Result<()> {
-        let params = serde_json::json!({
+        let mut params = serde_json::json!({
             "program": config.program,
             "args": config.args,
             "cwd": config.cwd,
-            "runInTerminal": true,
+            "runInTerminal": config.run_in_terminal.unwrap_or(true),
             "env": config.env
         });
+        // Strict adapters distinguish omitted launch options from explicit nulls.
+        if let Some(options) = params.as_object_mut() {
+            options.retain(|_, value| !value.is_null());
+        }
         let _resp = self
             .request_for_generation::<Launch>(params, generation, REQUEST_TIMEOUT)
             .map_err(|e| anyhow!(e.message))?;
@@ -1417,6 +1446,44 @@ impl DapRpcHandler {
 mod tests {
     use super::*;
     use ahead_rpc::core::CoreRpcHandler;
+
+    #[test]
+    fn adapter_notifications_preserve_session_lifecycle() -> Result<()> {
+        assert!(
+            decode_message(
+                r#"{"type":"event","event":"debugpySockets","body":{"sockets":[]}}"#
+            )?
+            .is_none()
+        );
+        assert!(matches!(
+            decode_message(r#"{"type":"event","event":"initialized"}"#)?,
+            Some(DapPayload::Event(DapEvent::Initialized(None)))
+        ));
+        assert!(matches!(
+            decode_message(
+                r#"{"type":"event","event":"thread","body":{"reason":"started","threadId":1}}"#
+            )?,
+            Some(DapPayload::Event(DapEvent::Thread { .. }))
+        ));
+        assert!(
+            decode_message(r#"{"type":"event","event":"stopped","body":{}}"#)
+                .is_err()
+        );
+        assert!(decode_message(r#"{"type":"response","event":"other"}"#).is_err());
+        assert!(decode_message(r#"{"type":"event","event":"other""#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn launch_reports_lldb_structured_error_without_message() -> Result<()> {
+        let response = serde_json::from_str(
+            r#"{"seq":0,"command":"launch","request_seq":2,"success":false,"body":{"error":{"format":"Failed to attach"}}}"#,
+        )?;
+        let error =
+            decode_response::<Launch>(response).expect_err("rejected launch");
+        assert_eq!(error.message, "Failed to attach");
+        Ok(())
+    }
 
     fn config(directory: &std::path::Path, command: &str) -> RunDebugConfig {
         serde_json::from_value(serde_json::json!({

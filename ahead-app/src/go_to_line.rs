@@ -187,22 +187,9 @@ mod tests {
     use crate::ross::{OpenColumn, OpenLocation};
     use gpui_kit::component::{Root, WindowExt};
     use gpui_kit::{
-        AppContext, Context, Focusable, IntoElement, ParentElement, Render,
-        TestAppContext, Window, div,
+        AppContext, EmptyView, Focusable, ParentElement, TestAppContext,
     };
     use std::sync::{Arc, Mutex};
-
-    struct TestRoot;
-
-    impl Render for TestRoot {
-        fn render(
-            &mut self,
-            window: &mut Window,
-            cx: &mut Context<Self>,
-        ) -> impl IntoElement {
-            div().children(Root::render_dialog_layer(window, cx))
-        }
-    }
 
     #[test]
     fn line_and_column_queries_are_one_based_and_clamped() {
@@ -219,7 +206,7 @@ mod tests {
     fn enter_navigates_to_line_and_column(cx: &mut TestAppContext) {
         cx.update(gpui_kit::component::init);
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let root = cx.new(|_| TestRoot);
+            let root = cx.new(|_| EmptyView);
             Root::new(root, window, cx)
         });
         let opened = Arc::new(Mutex::new(None));

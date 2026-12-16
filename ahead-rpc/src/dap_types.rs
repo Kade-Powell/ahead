@@ -76,6 +76,8 @@ pub struct RunDebugConfig {
     /// direct-config fallback treats `program`/`args` as the adapter command.
     pub debug_adapter: Option<String>,
     pub debug_adapter_args: Option<Vec<String>>,
+    /// Set to false for adapters that launch the target directly without a PTY.
+    pub run_in_terminal: Option<bool>,
     pub name: String,
     pub program: String,
     pub args: Option<Vec<String>>,
@@ -129,7 +131,7 @@ pub struct DapResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[serde(tag = "event", content = "body")]
+#[serde(tag = "event", content = "body", rename_all_fields = "camelCase")]
 // seq is omitted as unused and is not sent by some implementations
 pub enum DapEvent {
     Initialized(Option<DebuggerCapabilities>),

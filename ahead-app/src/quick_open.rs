@@ -556,6 +556,8 @@ impl Render for QuickOpen {
                     this.open_path(path.clone(), window, cx);
                 }))
         });
+        let count = self.results.len();
+        let noun = if count == 1 { "file" } else { "files" };
         let message = if let Some(error) = &self.error {
             error.clone()
         } else if self.loading_paths {
@@ -566,18 +568,12 @@ impl Render for QuickOpen {
             if self.results.is_empty() {
                 "Type to search files by name".to_string()
             } else {
-                format!(
-                    "{} recent files · ↑↓ navigate · ↵ open · Esc close",
-                    self.results.len()
-                )
+                format!("{count} recent {noun} · ↑↓ navigate · ↵ open · Esc close")
             }
         } else if self.results.is_empty() {
             "No matching files".to_string()
         } else {
-            format!(
-                "{} files · ↑↓ navigate · ↵ open · Esc close",
-                self.results.len()
-            )
+            format!("{count} {noun} · ↑↓ navigate · ↵ open · Esc close")
         };
 
         v_flex()
@@ -649,32 +645,18 @@ fn path_segments(path: &str, positions: &[usize]) -> Vec<(bool, String)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppContext, Arc, AtomicU64, Context, InputState, IntoElement, ParentElement,
-        QuickOpen, RECENT_FILE_LIMIT, Render, Task, Window, WindowExt,
-        close_dialog_on_escape_when_focused, div, merge_recent_paths, path_segments,
-        promote_active_file, recent_path_matches, split_location_query,
+        AppContext, Arc, AtomicU64, InputState, ParentElement, QuickOpen,
+        RECENT_FILE_LIMIT, Task, WindowExt, close_dialog_on_escape_when_focused,
+        merge_recent_paths, path_segments, promote_active_file, recent_path_matches,
+        split_location_query,
     };
     use crate::ross::{OpenColumn, OpenLocation, OpenRequest};
     use ahead_core::search::RankedPathMatch;
-    use gpui_kit::Focusable;
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{EmptyView, Focusable, TestAppContext};
     use std::{
         path::{Path, PathBuf},
         sync::Mutex,
     };
-
-    struct QuickOpenTestRoot;
-
-    impl Render for QuickOpenTestRoot {
-        fn render(
-            &mut self,
-            window: &mut Window,
-            cx: &mut Context<Self>,
-        ) -> impl IntoElement {
-            div()
-                .children(gpui_kit::component::Root::render_dialog_layer(window, cx))
-        }
-    }
 
     #[test]
     fn path_highlights_use_unicode_scalar_positions() {
@@ -801,7 +783,7 @@ mod tests {
         cx.update(gpui_kit::component::init);
         let proxy = crate::proxy_client::ProxyClient::new_for_test(PathBuf::new());
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let root = cx.new(|_| QuickOpenTestRoot);
+            let root = cx.new(|_| EmptyView);
             gpui_kit::component::Root::new(root, window, cx)
         });
         let query_focus = cx.update(move |window, cx| {
@@ -852,7 +834,7 @@ mod tests {
         cx.update(gpui_kit::component::init);
         let proxy = crate::proxy_client::ProxyClient::new_for_test(PathBuf::new());
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let root = cx.new(|_| QuickOpenTestRoot);
+            let root = cx.new(|_| EmptyView);
             gpui_kit::component::Root::new(root, window, cx)
         });
         let opened = Arc::new(Mutex::new(None));

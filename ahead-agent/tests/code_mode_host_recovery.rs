@@ -1,4 +1,8 @@
 #[cfg(unix)]
+#[path = "support/cargo_profile.rs"]
+mod cargo_profile;
+
+#[cfg(unix)]
 use codex_code_mode::CodeModeSessionProvider;
 #[cfg(unix)]
 use codex_code_mode::ExecuteRequest;
@@ -25,10 +29,8 @@ async fn process_host_exit_fails_active_cell_then_reopens_session() {
     use std::os::unix::fs::PermissionsExt;
 
     let test_executable = std::env::current_exe().expect("test executable path");
-    let target_directory = test_executable
-        .parent()
-        .and_then(Path::parent)
-        .expect("Cargo test executable is under target/debug/deps");
+    let target_directory = cargo_profile::test_profile(&test_executable)
+        .expect("Cargo test executable is under a recognized profile directory");
     let real_host_program = target_directory.join("ahead-code-mode-host");
     assert!(
         real_host_program.is_file(),

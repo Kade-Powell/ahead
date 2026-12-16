@@ -38,7 +38,6 @@ dev $workspace='.':
         -w ahead-agent-engine -w ahead-agent-graph-store -w ahead-agent-skills
         -w ahead-model-auth -w ahead-runtime-api
         -w ahead-code-mode-host -w ahead-code-mode-runtime
-        -w third_party/gpui-pre
         -i '**/tests/**' -i '**/tests.rs' -i '**/*_tests.rs'
         -i '**/AGENTS.md' -i '**/README.md'
         -i 'TODO.md' -i 'docs/development/**' -i 'docs/building-from-source.md'

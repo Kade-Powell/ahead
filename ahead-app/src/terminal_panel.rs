@@ -1968,8 +1968,8 @@ impl Render for TerminalPanel {
                             this.update_selection(event, cx);
                         },
                     ))
-                    .on_scroll_wheel(cx.listener(
-                        move |this, event: &ScrollWheelEvent, _, cx| {
+                    .on_scroll(cx.listener(
+                        move |this, event: &ScrollEvent, _, cx| {
                             if event.touch_phase == TouchPhase::Started {
                                 this.scroll_remainder = 0.0;
                             }
@@ -2344,7 +2344,7 @@ mod tests {
     use alacritty_terminal::term::{Config, Term};
     use alacritty_terminal::vte::ansi::Processor;
 
-    fn terminal_key_bytes_for(shortcut: &str) -> Option<Vec<u8>> {
+    fn terminal_key_bytes_for(shortcut: &'static str) -> Option<Vec<u8>> {
         let event = KeyDownEvent {
             keystroke: Keystroke::parse(shortcut).expect("terminal shortcut"),
             is_held: false,
@@ -2353,7 +2353,10 @@ mod tests {
         terminal_key_bytes(&event, TermMode::empty())
     }
 
-    fn terminal_scroll_action_for(shortcut: &str, mode: TermMode) -> Option<Scroll> {
+    fn terminal_scroll_action_for(
+        shortcut: &'static str,
+        mode: TermMode,
+    ) -> Option<Scroll> {
         let keystroke = Keystroke::parse(shortcut).expect("terminal shortcut");
         terminal_scroll_action(keystroke.key.as_str(), keystroke.modifiers, mode)
     }

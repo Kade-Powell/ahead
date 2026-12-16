@@ -61,9 +61,12 @@ external threads remain separate entries.
   task receives the capabilities allowed by the current phase, policy, role and
   explicit scope.
 
-“Teach me why this retry path behaves this way” creates a teaching task. “Debug
-this retry path” creates an assistance task. “Teach me while we debug it” creates
-an assistance task with a linked teaching arc; the debugging task remains the
+“Learn how the sample project doubles a number” and “Explain how the sample
+project doubles a number” both start a read-only teaching task with an
+investigation profile. “Teach me why this retry path behaves this way” creates
+a teaching task. “Debug this retry path” creates an assistance task.
+“Teach me while we debug it” creates an assistance task with a linked
+teaching arc. The debugging task remains the
 parent for execution, hypotheses and regression evidence. Switching between
 these requests does not create a new session or discard context.
 

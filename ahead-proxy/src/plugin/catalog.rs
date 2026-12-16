@@ -5706,6 +5706,7 @@ mod tests {
             ty: Some("lldb".to_string()),
             debug_adapter: None,
             debug_adapter_args: None,
+            run_in_terminal: None,
             name: "Run".to_string(),
             program: "/usr/bin/codelldb".to_string(),
             args: Some(vec!["--port".to_string()]),

@@ -1332,7 +1332,7 @@ fn open_shell<'a>(
             crate::extensions_panel::ExtensionsPanel::new(proxy.clone(), window, cx)
         });
         let debug = cx.new(|cx| {
-            crate::debug_bar::DebugBar::new(proxy.clone(), &paths[0], window, cx)
+            crate::debug_bar::DebugBar::new(proxy.clone(), &root_path, window, cx)
         });
         let git = cx.new(|cx| GitPanel::new(&root_path, window, cx));
         let tasks = cx.new(|cx| JustTasksPanel::new(&root_path, cx));
@@ -1808,6 +1808,87 @@ fn agent_command_focuses_the_active_chat_composer(cx: &mut TestAppContext) {
                 .is_focused(window)
         );
     });
+}
+
+#[gpui_kit::test]
+fn breakpoint_uses_the_current_caret_and_starts_with_all_files(
+    cx: &mut TestAppContext,
+) {
+    use ahead_rpc::proxy::{ProxyNotification, ProxyRpc};
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (shell, cx, proxy) =
+        open_shell(workspace.path(), &["main.rs", "lib.rs"], cx);
+    let rpc = proxy.rpc_for_test();
+    let notifications = rpc.rx();
+    for (index, file, line) in [(0, "main.rs", 1), (1, "lib.rs", 2)] {
+        shell.update_in(cx, |shell, window, cx| {
+            let code = shell.code_tabs[index].clone();
+            shell.set_active_code(code.clone(), cx);
+            let editor = code.read(cx).editor.clone();
+            let caret = if line == 1 { 0 } else { "saved\n".len() };
+            editor.update(cx, |editor, cx| {
+                editor.set_selected_range(caret..caret, cx)
+            });
+            shell.run_shell_command(
+                ShellShortcut::DebugKey("f9", false),
+                window,
+                cx,
+            );
+        });
+        assert!(
+            proxy
+                .breakpoints_for(&workspace.path().join(file))
+                .contains(&line)
+        );
+    }
+    shell.update_in(cx, |shell, window, cx| {
+        shell.run_shell_command(ShellShortcut::DebugKey("f5", false), window, cx);
+    });
+    let breakpoints = notifications
+        .try_iter()
+        .find_map(|event| match event {
+            ProxyRpc::Notification(ProxyNotification::DapStart {
+                breakpoints,
+                ..
+            }) => Some(breakpoints),
+            _ => None,
+        })
+        .expect("start debug request");
+    assert_eq!(breakpoints.len(), 2);
+    for (file, line) in [("main.rs", 1), ("lib.rs", 2)] {
+        let point = breakpoints
+            .get(&workspace.path().join(file))
+            .and_then(|points| points.first());
+        assert_eq!(point.map(|point| point.line), Some(line));
+    }
+}
+
+#[gpui_kit::test]
+fn search_command_focuses_the_query_on_open_and_return(cx: &mut TestAppContext) {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (shell, cx, _) = open_shell(workspace.path(), &["main.rs"], cx);
+    for _ in 0..2 {
+        shell.update_in(cx, |shell, window, cx| {
+            shell.run_shell_command(ShellShortcut::Search, window, cx);
+            assert!(
+                shell
+                    .search
+                    .read(cx)
+                    .query
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            shell.run_shell_command(ShellShortcut::Agent, window, cx);
+            assert!(
+                !shell
+                    .search
+                    .read(cx)
+                    .query
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+    }
 }
 
 #[gpui_kit::test]

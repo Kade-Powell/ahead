@@ -573,7 +573,6 @@ mod tests {
         let nested = base.join("nested");
         std::fs::create_dir(&nested).expect("nested external directory");
         let file = nested.join("ruff.toml");
-        std::fs::write(&file, "line-length = 88\n").expect("configuration");
         let mut watcher = FileWatcher::new();
         watcher.watch(&base, false, WatchToken(17));
         let (sender, receiver) = crossbeam_channel::unbounded();
@@ -593,7 +592,9 @@ mod tests {
             receiver.recv_timeout(Duration::from_millis(200)).is_err(),
             "unmatched files must be filtered before catalog delivery"
         );
-        std::fs::write(&file, "line-length = 100\n").expect("updated configuration");
+        // A pre-registration write can arrive late through macOS FSEvents
+        // and look like the unrelated Rust file got through the filter.
+        std::fs::write(&file, "line-length = 100\n").expect("configuration");
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let event = receiver

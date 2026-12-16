@@ -64,7 +64,42 @@
   The frame-pacing change is a lower-priority framework update. Zed's retained
   focus changes are relevant only if AHEAD adds focus-follows-mouse behavior.
 
+- Updated 2026-12-15: GPUI Kit 1.0.0 now selects standalone GPUI 0.3.0. Both
+  upstream fixes recorded above are present in that GPUI release, so AHEAD no
+  longer carries the `third_party/gpui-pre` fork. The lower-power frame-pacing
+  change remains outside this dependency upgrade.
+
 ## Review log
+
+### 2026-12-16 editor responsiveness
+
+The review compared source, with no code imports. AHEAD keeps GPUI Kit's
+editor, its indexed rope and the existing session and suggestion checks.
+
+| Reference | Change in `ahead-app/src/code_panel.rs` |
+| --- | --- |
+| Zed [lays out visible rows](https://github.com/zed-industries/zed/blob/7de85334f17d1260bd7b1ab88657028a2973f9d9/crates/editor/src/element.rs#L9298-L9337). RSCODE [borrows the lines it paints](https://github.com/rokartur/rscode/blob/9189bd513ebce546102daa36003646323550f796/native/crates/app/src/workbench/editor_view.rs#L2262-L2274). | Take a cheap rope snapshot for redraws. Look up line ends by index, limit comment markers to visible rows and defer copying text until a diff or quote lookup needs it. |
+| RSCODE [reuses word matches by document version](https://github.com/rokartur/rscode/blob/9189bd513ebce546102daa36003646323550f796/native/crates/app/src/editor/edit.rs#L365-L390). | Reuse comment locations, including missing or ambiguous quotes, only for the same rope snapshot and comment set. Share one source hash across comments. |
+| Zed [reads the completion prefix up to the caret](https://github.com/zed-industries/zed/blob/7de85334f17d1260bd7b1ab88657028a2973f9d9/crates/editor/src/completions.rs#L761-L774) and [refreshes markers in the background](https://github.com/zed-industries/zed/blob/7de85334f17d1260bd7b1ab88657028a2973f9d9/crates/editor/src/element.rs#L6442-L6484). | Scan back through the current identifier for local completion filtering. After 180 ms of idle time, check for an open call on a background snapshot. Discard stale results if the caret or request changed. |
+
+An optimized standalone Rust probe measured the old and new AHEAD helpers on
+the same Mac. It used 49-byte CRLF rows containing an emoji and `value.éclair_42`,
+with the caret at the end of the last identifier. The old path copied the rope
+and used string scans for line end and prefix. The new path cloned the rope
+and used the editor's byte cursor. Both paths returned identical offsets and
+prefixes. Each ran four warmups and 61 measured samples per size.
+
+| Lines | Previous median / p95 (µs) | Updated median / p95 (µs) |
+| ---: | ---: | ---: |
+| 1,000 | 20.833 / 22.333 | 0.167 / 0.209 |
+| 50,000 | 970.125 / 1,095.833 | 0.250 / 0.292 |
+| 300,000 | 7,304.959 / 8,325.042 | 0.250 / 0.292 |
+
+The probe excludes rendering, syntax analysis, language servers and input
+delivery. End-to-end typing and scroll latency need separate measurements.
+The timings describe AHEAD alone.
+
+### Earlier reviews
 
 - 2026-11-02: reviewed Zed commit `37faef8` (`Protect against solargraph
   LSP violations`) in `crates/editor/src/code_context_menus.rs`. Zed checks

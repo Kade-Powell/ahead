@@ -6513,18 +6513,16 @@ It also passed four source-matched app regressions: directory launch,
       repository search found `language_syntax_for_path` only in its export,
       definition and tests; the production proxy/editor route was added later
       (see 2026-10-14 below). The pinned
-      GPUI Kit 0.6.6 already exposes
-      `LanguageRegistry::register_parser_factory`, but that callback is
-      synchronous and consumes tree-sitter 0.26 types. Its tree-sitter `wasm`
-      feature pulls Wasmtime C API 36 while the extension host uses Wasmtime 48;
-      the published gpui-component 0.7.1 still pins tree-sitter 0.26.13, so a
-      GPUI Kit upgrade alone does not remove this seam.
+      GPUI Kit 1.0.0 still exposes `LanguageRegistry::register_parser_factory`
+      as a synchronous callback. Its component crate and AHEAD's extension
+      host now share tree-sitter 0.27.2. The `wasm` feature and the extension
+      host both resolve Wasmtime 48.0.11.
       Zed's `LanguageRegistry::get_or_load_grammar` loads grammar bytes on its
       executor and feeds a shared parser pool using its tree-sitter
       0.27/Wasmtime 48 pairing (`../zed/crates/language/src/language_registry.rs`,
-      `../zed/crates/language/src/language.rs`). Do not pass the incompatible
-      Tree-sitter `Language` types across the GPUI boundary or do file/WASM work
-      in its synchronous factory. The 2026-10-07 design exploration used Zed's
+      `../zed/crates/language/src/language.rs`). Keep file and WASM loading on
+      the extension host's async path, outside the synchronous parser factory.
+      The 2026-10-07 design exploration used Zed's
       `crates/language/src/syntax_map.rs` (`QueryCursor` over parsed syntax
       layers) and `crates/language/src/language.rs::build_highlight_map`
       (capture names to theme entries) as references, and proposed returning
@@ -8390,8 +8388,12 @@ It also passed four source-matched app regressions: directory launch,
       settled. The combined TypeScript/Python run measured 89.2 ms p50 and
       793.0 ms p95 across 17 proxy round trips; the slow replies were
       incomplete Python batches, which Zed also re-requests. These are
-      protocol timings, not native typing-to-popup measurements. Native
-      keystroke latency and the current desktop's rendered popup remain open.
+      protocol timings. On 2026-12-16 the macOS GPUI Kit 1.0 build displayed
+      a Rust completion for `math::dou`, inserted `double(value)`, showed
+      signature help and accepted `21`. Measure native keystroke-to-popup
+      latency and scroll frame times on large files. The [editor lookup
+      comparison](docs/development/zed-tracking.md#2026-12-16-editor-responsiveness)
+      covers rope operations only.
       On 2026-11-02, bounded current-buffer word completion to Zed's 5,000-row
       caret window, retaining AHEAD's 512 KiB cap for very large byte ranges.
       The shared `just dev` app rebuild succeeded; all four `local_word`
@@ -12457,18 +12459,20 @@ It also passed four source-matched app regressions: directory launch,
       tests. A disposable local mock adapter requested an integrated terminal:
       the native editor rendered `AHEAD_DAP_TERMINAL_OK`, the adapter received
       `shellProcessId`, Shift+F5 reached `disconnect`, and the shell PID exited.
-      This does not prove real LLDB/Node/Python adapters, concurrent requests,
-      cancellation during terminal spawn, or Linux/Windows behavior. Add a
-      repeatable native smoke fixture; verify rejected/timeout requests, shell
+      On 2026-12-16, the installed macOS app hit real breakpoints with debugpy
+      and Xcode LLDB in the editor smoke project, displayed the stack and local
+      `value = 21`, stepped with F10 and completed with F5. LLDB required
+      [direct launch](docs/building-from-source.md) with `run-in-terminal = false`.
+      Diagnose Xcode's `--launch-target` timeout in the PTY handoff. It also
+      reproduced with a standalone DAP client. Verify Node, concurrent requests,
+      cancellation during terminal spawn and Linux/Windows behavior. Automate
+      the native fixture and verify rejected/timeout requests, shell
       startup failures, requested terminal title/kind and the command's PID
       semantics. When no project config exists, the built-in defaults still
       point at `target/debug/ahead` even for arbitrary projects. Prefer project
       configs and implement VS Code `launch.json` discovery before calling the
       debugger broadly usable. Do not infer high-fidelity debugger features
       from this handoff.
-      The rebuilt-proxy standalone shutdown smoke passes all three disposable
-      mock adapter modes. The separate native mock probe above exercises
-      `runInTerminal`, but not a real debuggee.
 ## Terminal and agent-panel acceptance
 
 - [ ] Verify the new Zed-style terminal-tab rename flow and finish native

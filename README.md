@@ -35,13 +35,17 @@ That is what AHEAD means: **Assisted Human Engineering and Development**. We aim
 
 ## Installation
 
-Install AHEAD directly from GitHub with Cargo:
+Install the AHEAD preview from GitHub with a current stable Rust toolchain.
+Check the [platform prerequisites](docs/building-from-source.md) before building.
 
 ```sh
-cargo install --git https://github.com/Kade-Powell/ahead.git --bin ahead --profile release-lto --locked
+cargo install --locked --git https://github.com/Kade-Powell/ahead.git --tag ahead-v0.0.1 ahead
 ```
 
-This installs the `ahead` executable into `$HOME/.cargo/bin`. See the [installation notes](docs/installing-with-package-manager.md) for checkout builds and packaging commands.
+Run `ahead` from your project directory. Cargo installs `ahead` and
+`ahead-askpass` together. For models that require Code Mode, follow the
+[host installation steps](docs/installing-with-package-manager.md#code-mode-host)
+on macOS or Linux.
 
 ## Contributing
 

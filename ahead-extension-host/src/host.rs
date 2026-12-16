@@ -2998,6 +2998,22 @@ enum GuestExtension {
 type GuestSession = (Store<HostState>, GuestExtension);
 type GuestSlot = Arc<tokio::sync::Mutex<Option<GuestSession>>>;
 
+pub(crate) fn extension_engine() -> Result<&'static Engine> {
+    static ENGINE: OnceLock<std::result::Result<Engine, String>> = OnceLock::new();
+    ENGINE
+        .get_or_init(|| {
+            let mut config = Config::new();
+            config.wasm_component_model(true);
+            // Wasmtime requires one trap strategy across grammars and components.
+            // Forking agent and server processes rules out Mach ports on macOS.
+            #[cfg(target_os = "macos")]
+            config.macos_use_mach_ports(false);
+            Engine::new(&config).map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| anyhow!("creating extension host engine: {error}"))
+}
+
 pub struct ExtensionHost {
     engine: Engine,
     sessions: Mutex<HashMap<(PathBuf, PathBuf), GuestSlot>>,
@@ -3014,20 +3030,7 @@ impl ExtensionHost {
 
     pub fn new_with_node_runtime(node_runtime: NodeRuntime) -> Result<Self> {
         let granted_capabilities = ExtensionCapabilityGrants::load_for_user()?;
-        static ENGINE: OnceLock<std::result::Result<Engine, String>> =
-            OnceLock::new();
-        let engine = ENGINE
-            .get_or_init(|| {
-                let mut config = Config::new();
-                config.wasm_component_model(true);
-                // Agent and server launches fork; Wasmtime's Mach ports are not fork-safe.
-                #[cfg(target_os = "macos")]
-                config.macos_use_mach_ports(false);
-                Engine::new(&config).map_err(|error| error.to_string())
-            })
-            .as_ref()
-            .map_err(|error| anyhow!("creating extension host engine: {error}"))?
-            .clone();
+        let engine = extension_engine()?.clone();
         Ok(Self {
             engine,
             sessions: Mutex::new(HashMap::new()),

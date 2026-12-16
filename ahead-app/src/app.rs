@@ -2222,6 +2222,13 @@ impl Shell {
         }
         self.active_center_panel = Some(panel);
         self.refresh_center_layout(window, cx);
+        if panel == CenterPanel::Search {
+            self.search
+                .read(cx)
+                .query
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
     }
 
     fn open_extensions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4534,13 +4541,17 @@ impl Shell {
             CommandPalette => self.open_command_palette(window, cx),
             NewTerminal => self.new_terminal(window, cx),
             Debug => self.show_debug(window, cx),
+            DebugKey("f9", false) => {
+                let code = self.code.read(cx);
+                let location = (!self.code_tabs.is_empty()
+                    && code.is_text_available()
+                    && !code.file_path.is_empty())
+                .then(|| (code.file_path.clone(), code.current_line(cx) + 1));
+                self.debug_bar
+                    .update(cx, |bar, cx| bar.toggle_at(location, cx));
+            }
             DebugKey(key, shift) => {
-                let (file_path, line) = self.code.read_with(cx, |code, _| {
-                    (code.file_path.clone(), code.active_line)
-                });
                 self.debug_bar.update(cx, |debug_bar, cx| {
-                    debug_bar.file_path = file_path;
-                    debug_bar.active_line = line;
                     debug_bar.handle_shortcut(key, shift, cx);
                 });
             }
@@ -5189,7 +5200,6 @@ impl Render for Shell {
                     .border_t_1()
                     .border_color(border),
             )
-            .children(gpui_kit::component::Root::render_dialog_layer(window, cx))
     }
 }
 
@@ -5698,7 +5708,8 @@ pub fn launch() {
                 } else {
                     explorer_root
                 };
-                cx.open_window(TitleBar::window_options(), |window, cx| {
+                let opened_window =
+                    cx.open_window(TitleBar::window_options(), move |window, cx| {
                     let (area, skin) =
                         DockSkin::dock_area("ahead-shell", None, window, cx);
                     skin.set_panel_style(PanelStyle::TabBar, cx);
@@ -5804,7 +5815,7 @@ pub fn launch() {
                     let debug_bar = cx.new(|cx| {
                         crate::debug_bar::DebugBar::new(
                             proxy.clone(),
-                            &path,
+                            &explorer_root,
                             window,
                             cx,
                         )
@@ -6235,7 +6246,11 @@ pub fn launch() {
                     });
                     root
                 })
-                .expect("Failed to open AHEAD window");
+                    .await;
+                if let Err(error) = opened_window {
+                    eprintln!("Failed to open AHEAD window: {error}");
+                    return;
+                }
                 cx.update(|cx| cx.activate(true));
             })
             .detach();

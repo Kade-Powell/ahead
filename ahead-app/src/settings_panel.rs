@@ -611,14 +611,6 @@ struct ModelListScrollMask {
     minimum_offset: Pixels,
 }
 
-impl IntoElement for ModelListScrollMask {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for ModelListScrollMask {
     type RequestLayoutState = ();
     type PrepaintState = Hitbox;
@@ -673,7 +665,7 @@ impl Element for ModelListScrollMask {
         let scroll_handle = self.scroll_handle.clone();
         let minimum_offset = self.minimum_offset;
         let current_view = window.current_view();
-        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase != DispatchPhase::Capture
                 || !hitbox_id.should_handle_scroll(window)
             {
@@ -733,7 +725,7 @@ fn model_visibility_scroll_area(
                     }),
             ),
         )
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
 }
 
 fn provider_id_for(name: &str, fallback: &str) -> String {
@@ -3121,7 +3113,7 @@ mod tests {
                         ),
                     )
                     .track_scroll(&self.model_scroll)
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .size_full(),
                     cx.theme().border.opacity(0.35),
                     cx.theme().scrollbar_thumb,
@@ -3167,7 +3159,7 @@ mod tests {
             }
         });
         cx.update(|window, cx| _ = window.draw(cx));
-        cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        cx.simulate_event(gpui_kit::ScrollEvent {
             position: gpui_kit::point(gpui_kit::px(50.), gpui_kit::px(100.)),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),
@@ -3186,7 +3178,7 @@ mod tests {
             (0, gpui_kit::px(0.))
         );
 
-        cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        cx.simulate_event(gpui_kit::ScrollEvent {
             position: gpui_kit::point(gpui_kit::px(50.), gpui_kit::px(350.)),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),
@@ -3204,7 +3196,7 @@ mod tests {
 
         let page_top_before_model_scroll =
             (page_top.item_ix, page_top.offset_in_item);
-        cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        cx.simulate_event(gpui_kit::ScrollEvent {
             position: gpui_kit::point(gpui_kit::px(50.), gpui_kit::px(100.)),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),
@@ -3222,7 +3214,7 @@ mod tests {
             page_top_before_model_scroll
         );
 
-        cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        cx.simulate_event(gpui_kit::ScrollEvent {
             position: gpui_kit::point(gpui_kit::px(370.), gpui_kit::px(100.)),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),
@@ -3240,7 +3232,7 @@ mod tests {
             page_top_before_model_scroll
         );
 
-        cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        cx.simulate_event(gpui_kit::ScrollEvent {
             position: gpui_kit::point(gpui_kit::px(370.), gpui_kit::px(100.)),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),
@@ -3258,7 +3250,7 @@ mod tests {
             page_top_before_model_scroll
         );
 
-        cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        cx.simulate_event(gpui_kit::ScrollEvent {
             position: gpui_kit::point(gpui_kit::px(50.), gpui_kit::px(100.)),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),
@@ -3272,7 +3264,7 @@ mod tests {
             page_top_before_model_scroll
         );
 
-        cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        cx.simulate_event(gpui_kit::ScrollEvent {
             position: gpui_kit::point(gpui_kit::px(50.), gpui_kit::px(100.)),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),
@@ -3288,7 +3280,7 @@ mod tests {
             page_top_before_model_scroll
         );
 
-        cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        cx.simulate_event(gpui_kit::ScrollEvent {
             position: gpui_kit::point(gpui_kit::px(50.), gpui_kit::px(100.)),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),
@@ -4954,7 +4946,7 @@ impl SettingsPanel {
                                                     .track_scroll(&scroll_handle)
                                                     // Stop scroll chaining only after the virtual
                                                     // list has processed its own wheel event.
-                                                    .on_scroll_wheel(|_, _, cx| {
+                                                    .on_scroll(|_, _, cx| {
                                                         cx.stop_propagation()
                                                     })
                                                     .size_full(),

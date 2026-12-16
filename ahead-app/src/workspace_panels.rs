@@ -2479,7 +2479,7 @@ impl Render for GitPanel {
                                                 ),
                                             )
                                                 .track_scroll(&self.commit_patch_scroll)
-                                                .on_scroll_wheel(|_, _, cx| {
+                                                .on_scroll(|_, _, cx| {
                                                     cx.stop_propagation()
                                                 })
                                                 .size_full(),

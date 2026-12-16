@@ -700,24 +700,8 @@ mod tests {
     use gpui_kit::component::WindowExt;
     use gpui_kit::component::input::InputState;
     use gpui_kit::prelude::*;
-    use gpui_kit::{
-        AppContext, Context, Focusable, IntoElement, Render, TestAppContext, Window,
-        div,
-    };
+    use gpui_kit::{AppContext, EmptyView, Focusable, TestAppContext};
     use std::sync::{Arc, Mutex};
-
-    struct TestRoot;
-
-    impl Render for TestRoot {
-        fn render(
-            &mut self,
-            window: &mut Window,
-            cx: &mut Context<Self>,
-        ) -> impl IntoElement {
-            div()
-                .children(gpui_kit::component::Root::render_dialog_layer(window, cx))
-        }
-    }
 
     #[test]
     fn filters_commands_by_name_and_keyword() {
@@ -938,7 +922,7 @@ mod tests {
     fn palette_filters_and_runs_selected_command(cx: &mut TestAppContext) {
         cx.update(gpui_kit::component::init);
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let root = cx.new(|_| TestRoot);
+            let root = cx.new(|_| EmptyView);
             gpui_kit::component::Root::new(root, window, cx)
         });
         let selected = Arc::new(Mutex::new(None));
@@ -970,7 +954,7 @@ mod tests {
     ) {
         cx.update(gpui_kit::component::init);
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let root = cx.new(|_| TestRoot);
+            let root = cx.new(|_| EmptyView);
             gpui_kit::component::Root::new(root, window, cx)
         });
         let selected = Arc::new(Mutex::new(None));

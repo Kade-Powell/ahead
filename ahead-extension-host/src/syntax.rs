@@ -50,7 +50,6 @@ struct SyntaxBudget {
     injected_bytes: usize,
 }
 
-static ENGINE: OnceLock<tree_sitter::wasmtime::Engine> = OnceLock::new();
 static GRAMMARS: OnceLock<Mutex<HashMap<RuntimeKey, Arc<Mutex<GrammarRuntime>>>>> =
     OnceLock::new();
 
@@ -130,7 +129,7 @@ fn captures_inner(
         let Some((query_match, capture_index)) = captures.next() else {
             break;
         };
-        let Some(capture) = query_match.captures.get(*capture_index) else {
+        let Some(capture) = query_match.captures().get(*capture_index) else {
             continue;
         };
         let Some(scope) = capture_names.get(capture.index as usize) else {
@@ -178,7 +177,7 @@ fn captures_inner(
                 .or_else(|| {
                     let capture_index = language_capture?;
                     let capture = query_match
-                        .captures
+                        .captures()
                         .iter()
                         .find(|capture| capture.index == capture_index)?;
                     let range = capture.node.byte_range();
@@ -204,7 +203,7 @@ fn captures_inner(
             let remaining_ranges =
                 MAX_INJECTION_RANGES.saturating_sub(budget.injection_ranges);
             let ranges = query_match
-                .captures
+                .captures()
                 .iter()
                 .filter(|capture| capture.index == content_capture)
                 .map(|capture| capture.node.range())
@@ -225,7 +224,7 @@ fn captures_inner(
                 .any(|property| property.key.as_ref() == "injection.combined");
             let host_range = host_capture.and_then(|capture_index| {
                 query_match
-                    .captures
+                    .captures()
                     .iter()
                     .find(|capture| capture.index == capture_index)
                     .map(|capture| {
@@ -330,15 +329,25 @@ fn runtime_key(syntax: &LanguageSyntax) -> RuntimeKey {
     }
 }
 
+fn grammar_store() -> Result<WasmStore> {
+    WasmStore::new(crate::host::extension_engine()?)
+        .context("creating extension grammar store")
+}
+
+#[test]
+fn grammar_and_extension_component_can_run_in_the_same_process() -> Result<()> {
+    let _store = grammar_store()?;
+    let _host = crate::ExtensionHost::new()?;
+    Ok(())
+}
+
 fn load_runtime(syntax: &LanguageSyntax) -> Result<GrammarRuntime> {
     ensure!(
         !syntax.grammar_name.is_empty()
             && !syntax.grammar_name.as_bytes().contains(&0),
         "extension grammar name is invalid"
     );
-    let engine = ENGINE.get_or_init(tree_sitter::wasmtime::Engine::default);
-    let mut store =
-        WasmStore::new(engine).context("creating extension grammar store")?;
+    let mut store = grammar_store()?;
     let language = store
         .load_language(&syntax.grammar_name, &syntax.wasm)
         .context("loading extension grammar WASM")?;

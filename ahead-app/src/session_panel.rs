@@ -2251,7 +2251,7 @@ impl SessionPanel {
                 }
                 this.model_select_popup_open = popup_open;
                 if popup_open {
-                    // gpui-kit 0.6.6 compares indices after filtering; start each choice without stale indices.
+                    // Filtering can put a different model at the previously selected index.
                     select.update(cx, |state, cx| state.clear_selection(cx));
                     this.refresh_discovered_models(window, cx);
                 }
@@ -11258,6 +11258,9 @@ mod tests {
             });
             window.draw(cx).clear(cx);
         });
+        // TextView parses updates on its background executor.
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
         let button = window.debug_bounds(selector).expect("browser action");
         window.simulate_click(button.center(), Default::default());
         let url = window.opened_url().expect("preview opened by the click");

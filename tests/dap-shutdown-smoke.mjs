@@ -14,11 +14,12 @@ const source = fileURLToPath(import.meta.url);
 if (process.argv[2] === "--adapter") {
   const [log, mode] = process.argv.slice(3);
   const record = (event) => appendFileSync(log, JSON.stringify({ event, pid: process.pid }) + "\n");
-  let sequence = 0;
-  const reply = (request, body) => {
-    const message = JSON.stringify({ type: "response", seq: sequence++, request_seq: request.seq, command: request.command, success: true, body });
+  let sequence = 1;
+  const send = (payload) => {
+    const message = JSON.stringify({ seq: sequence++, ...payload });
     process.stdout.write(`Content-Length: ${Buffer.byteLength(message)}\r\n\r\n${message}`);
   };
+  const reply = (request, body) => send({ type: "response", request_seq: request.seq, command: request.command, success: true, body });
   record("started");
   process.stderr.on("error", () => {}); // The write callback records this in the fixture log.
   let pending = Buffer.alloc(0);
@@ -34,6 +35,13 @@ if (process.argv[2] === "--adapter") {
       const request = JSON.parse(pending.subarray(headerEnd + 4, end));
       pending = pending.subarray(end);
       if (request.type !== "request") continue;
+      if (request.command === "initialize") assert.equal(request.seq, 1);
+      if (request.command === "launch") {
+        assert.equal(request.seq, 2);
+        assert.deepEqual(request.arguments.args, []);
+        assert.equal(request.arguments.runInTerminal, mode !== "stderr");
+        assert(!Object.hasOwn(request.arguments, "env"));
+      }
       record(request.command);
       if (request.command === "initialize") {
         if (mode === "initializing") continue;
@@ -47,6 +55,7 @@ if (process.argv[2] === "--adapter") {
           if (!drained) continue;
           record("stderr-drained");
         }
+        send({ type: "event", event: "debugpySockets", body: { sockets: [] } });
         reply(request, {});
       } else if (request.command === "launch") {
         reply(request, null);
@@ -111,6 +120,7 @@ if (process.argv[2] === "--adapter") {
           cwd: workspace,
           "debug-adapter": process.execPath,
           "debug-adapter-args": [source, "--adapter", log, mode],
+          ...(mode === "stderr" ? { "run-in-terminal": false } : {}),
         },
         breakpoints: {},
       });

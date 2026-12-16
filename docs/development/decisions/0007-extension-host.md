@@ -37,9 +37,10 @@ Users do not configure separate arbitrary language-server commands.
   user; `download_file` and `npm:install` require a matching user grant.
   Workspace manifests cannot grant themselves host capabilities. If user grant
   settings are invalid, the extension host fails closed and reports the issue
-  in Language Servers rather than silently enabling extensions. The Wasmtime
-  engine is shared process-wide,
-  while each extension host retains its own guest sessions, following Zed's
+  in Language Servers rather than silently enabling extensions. Tree-sitter
+  WASM grammars and extension components share one process-wide Wasmtime
+  engine so they agree on trap handling regardless of load order. Each
+  extension host retains its own guest sessions, following Zed's
   `extension_host/src/wasm_host.rs` engine lifecycle. Extension updates carry
   their ID through the restart notification and evict only that package's
   cached guests; manual language-server restarts clear all guests. On macOS,
@@ -141,9 +142,9 @@ and grouping follow pinned Zed's
 [`get_injections`](https://github.com/zed-industries/zed/blob/418f89714891f9d8105a3e92e60b9a7a5084d232/crates/language/src/syntax_map.rs#L1667)
 and `language_for_name_or_extension` behavior; AHEAD intentionally omits Zed's
 incremental changed-range queue because this path reparses one bounded snapshot.
-GPUI Kit pins Tree-sitter 0.26.13, whose WASM feature brings Wasmtime C API 36;
-the extension guest host remains on Wasmtime 48. This is a separate grammar
-engine with a measurable first-build cost, not a second GPUI parser type.
+GPUI Kit 1.0 and the extension host share Tree-sitter 0.27.2. Its WASM
+grammar engine and the extension guest host both use Wasmtime 48. The host
+still loads grammars and executes queries off the UI thread.
 
 The optional AHEAD additions feed remains available for packages reviewed,
 built and published by AHEAD. Zed's public `extensions.toml`, `.gitmodules` and

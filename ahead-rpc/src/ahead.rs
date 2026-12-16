@@ -104,6 +104,10 @@ impl WorkKind {
             "maintain",
         ]) {
             Self::InternalImprovement
+        } else if has(&["learn how", "explain how"])
+            && TaskIntent::infer_from_request(&request) == TaskIntent::Teaching
+        {
+            Self::Investigation
         } else {
             Self::ProductChange
         }
@@ -161,6 +165,7 @@ impl TaskIntent {
             "help me learn",
             "i want to learn",
             "learn about",
+            "learn how",
             "help me understand",
             "walk me through",
             "explain why",
@@ -1711,6 +1716,19 @@ mod task_tests {
 
     #[test]
     fn request_inference_keeps_teaching_separate_from_work_kind() {
+        for goal in [
+            "Learn how the sample project doubles a number and how its tests work.",
+            "Explain how the sample project doubles a number.",
+        ] {
+            assert_eq!(TaskIntent::infer_from_request(goal), TaskIntent::Teaching);
+            assert_eq!(WorkKind::infer_from_request(goal), WorkKind::Investigation);
+        }
+        let mixed = "Learn how the tests work while we implement this feature";
+        assert_eq!(
+            TaskIntent::infer_from_request(mixed),
+            TaskIntent::Assistance
+        );
+        assert_eq!(WorkKind::infer_from_request(mixed), WorkKind::ProductChange);
         assert_eq!(
             TaskIntent::infer_from_request(
                 "Teach me why this retry path behaves this way"

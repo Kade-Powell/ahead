@@ -24,7 +24,7 @@ url = { workspace = true }
 reqwest = { workspace = true }
 regex = { workspace = true }
 tempfile = { workspace = true }
-tree-sitter = { version = "=0.26.13", features = ["wasm"] }
+tree-sitter = { version = "=0.27.2", features = ["wasm"] }
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 wasmtime = { workspace = true }
 wasmtime-wasi = { workspace = true }

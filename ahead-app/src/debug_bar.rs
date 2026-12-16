@@ -209,9 +209,8 @@ fn render_debug_variables(
 pub struct DebugBar {
     pub focus: FocusHandle,
     pub proxy: Arc<ProxyClient>,
-    pub file_path: String,
+    workspace: PathBuf,
     pub status: SharedString,
-    pub active_line: u32,
     configurations: Vec<ahead_rpc::dap_types::RunDebugConfig>,
     selected_configuration: Option<usize>,
     configuration_select: Entity<SelectState<Vec<String>>>,
@@ -238,7 +237,7 @@ pub struct DebugBar {
 impl DebugBar {
     pub fn new(
         proxy: Arc<ProxyClient>,
-        file_path: &str,
+        workspace: &str,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -291,9 +290,8 @@ impl DebugBar {
         Self {
             focus: cx.focus_handle(),
             proxy,
-            file_path: file_path.to_string(),
+            workspace: PathBuf::from(workspace),
             status: "Debugger idle · F9 toggles breakpoint".into(),
-            active_line: 3,
             configurations,
             selected_configuration,
             configuration_select,
@@ -571,16 +569,6 @@ impl DebugBar {
         .detach();
     }
 
-    fn breakpoints(&self) -> Vec<u32> {
-        let mut bps: Vec<u32> = self
-            .proxy
-            .breakpoints_for(PathBuf::from(&self.file_path).as_path())
-            .into_iter()
-            .collect();
-        bps.sort_unstable();
-        bps
-    }
-
     fn status_text(&self) -> SharedString {
         let debug = self.proxy.debug();
         if let Some(error) = debug.error {
@@ -604,13 +592,20 @@ impl DebugBar {
         }
     }
 
-    fn toggle_current(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_at(
+        &mut self,
+        location: Option<(String, u32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, line)) = location else {
+            self.status = "Open a source file to set a breakpoint".into();
+            cx.notify();
+            return;
+        };
         self.interrupt_speech();
-        self.proxy.toggle_breakpoint(
-            PathBuf::from(&self.file_path).as_path(),
-            self.active_line,
-        );
-        self.status = format!("Breakpoint Ln {}", self.active_line).into();
+        self.proxy
+            .toggle_breakpoint(std::path::Path::new(&path), line);
+        self.status = format!("Toggled breakpoint on line {line}").into();
         cx.notify();
     }
 
@@ -629,18 +624,24 @@ impl DebugBar {
             cx.notify();
             return;
         };
-        let bps: Vec<u32> = self.breakpoints();
-        let mut map: HashMap<PathBuf, Vec<ahead_rpc::dap_types::SourceBreakpoint>> =
-            HashMap::new();
-        map.insert(
-            PathBuf::from(&self.file_path),
-            bps.into_iter()
-                .map(|line| ahead_rpc::dap_types::SourceBreakpoint {
-                    line: line as usize,
-                    ..Default::default()
-                })
-                .collect(),
-        );
+        let map = self
+            .proxy
+            .debug()
+            .breakpoints
+            .into_iter()
+            .filter(|(_, lines)| !lines.is_empty())
+            .map(|(path, lines)| {
+                let mut points: Vec<_> = lines
+                    .into_iter()
+                    .map(|line| ahead_rpc::dap_types::SourceBreakpoint {
+                        line: line as usize,
+                        ..Default::default()
+                    })
+                    .collect();
+                points.sort_unstable_by_key(|point| point.line);
+                (path, points)
+            })
+            .collect();
         if self.proxy.dap_start(config, map) {
             self.status = "Debug session starting via ahead-proxy".into();
         }
@@ -669,7 +670,6 @@ impl DebugBar {
                 }
                 cx.notify();
             }
-            ("f9", false) => self.toggle_current(cx),
             ("f10", false) if can_step => {
                 self.interrupt_speech();
                 if self.proxy.dap_step_over_for_thread(self.selected_thread_id) {
@@ -787,7 +787,12 @@ impl Render for DebugBar {
         let dbg = self.proxy.debug();
         let can_step = dbg.state == DapSessionState::Stopped
             && self.selected_thread_id.or(dbg.thread_id).is_some();
-        let bps = self.breakpoints();
+        let mut bps: Vec<_> = dbg
+            .breakpoints
+            .iter()
+            .flat_map(|(path, lines)| lines.iter().map(move |&line| (path, line)))
+            .collect();
+        bps.sort_unstable();
         let mut thread_ids = dbg.thread_frames.keys().copied().collect::<Vec<_>>();
         thread_ids.sort_unstable();
         let selected_thread_id = self.selected_thread_id.or(dbg.thread_id);
@@ -833,6 +838,8 @@ impl Render for DebugBar {
             .child(
                 h_flex()
                     .h(px(40.))
+                    .flex_shrink_0()
+                    .debug_selector(|| "debug-toolbar".to_string())
                     .px_3()
                     .gap_2()
                     .items_center()
@@ -849,13 +856,15 @@ impl Render for DebugBar {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(10.))
                             .text_color(muted)
-                            .child(format!("{state_label} · {} breakpoint{}", bps.len(), if bps.len() == 1 { "" } else { "s" })),
+                            .child(state_label.clone()),
                     )
                     .child(div()
-                        .w(px(250.))
-                        .min_w_0()
+                        .w(px(180.))
+                        .min_w(px(112.))
                         .child(
                             Select::new(&self.configuration_select)
                                 .placeholder("Select debug configuration")
@@ -880,13 +889,13 @@ impl Render for DebugBar {
                             .icon(IconName::CircleDot)
                             .label("Breakpoint")
                             .tooltip("Toggle Breakpoint at current line (F9)")
-                            .on_click(cx.listener(|this: &mut Self, _, _, cx| this.handle_shortcut("f9", false, cx))),
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::app::ToggleBreakpoint), cx)),
                     )
                     .child(
                         Button::new("dbg_continue")
                             .disabled(!can_step)
                             .icon(IconName::Play)
-                            .label("Continue")
+                            .accessibility_label("Continue")
                             .tooltip("Continue (F5)")
                             .on_click(cx.listener(|this: &mut Self, _, _, cx| this.handle_shortcut("f5", false, cx))),
                     )
@@ -894,7 +903,7 @@ impl Render for DebugBar {
                         Button::new("dbg_step_over")
                             .disabled(!can_step)
                             .icon(IconName::StepForward)
-                            .label("Step Over")
+                            .accessibility_label("Step Over")
                             .tooltip("Step Over (F10)")
                             .on_click(cx.listener(|this: &mut Self, _, _, cx| this.handle_shortcut("f10", false, cx))),
                     )
@@ -902,7 +911,7 @@ impl Render for DebugBar {
                         Button::new("dbg_step_into")
                             .disabled(!can_step)
                             .icon(IconName::ArrowDownToLine)
-                            .label("Step Into")
+                            .accessibility_label("Step Into")
                             .tooltip("Step Into (F11)")
                             .on_click(cx.listener(|this: &mut Self, _, _, cx| this.handle_shortcut("f11", false, cx))),
                     )
@@ -910,7 +919,7 @@ impl Render for DebugBar {
                         Button::new("dbg_step_out")
                             .disabled(!can_step)
                             .icon(IconName::ArrowUpFromLine)
-                            .label("Step Out")
+                            .accessibility_label("Step Out")
                             .tooltip("Step Out (⇧F11)")
                             .on_click(cx.listener(|this: &mut Self, _, _, cx| this.handle_shortcut("f11", true, cx))),
                     )
@@ -918,6 +927,7 @@ impl Render for DebugBar {
                         Button::new("dbg_stop")
                             .disabled(!dbg.state.can_stop())
                             .icon(IconName::Square)
+                            .accessibility_label("Stop Session")
                             .tooltip("Stop Session (⇧F5)")
                             .on_click(cx.listener(|this: &mut Self, _, _, cx| this.handle_shortcut("f5", true, cx))),
                     ),
@@ -926,9 +936,12 @@ impl Render for DebugBar {
                 h_flex()
                     .flex_1()
                     .min_h_0()
+                    .items_stretch()
+                    .overflow_hidden()
                     .child(
                         v_flex()
-                            .w(px(260.))
+                            .flex_1()
+                            .min_w_0()
                             .min_h_0()
                             .p_3()
                             .gap_2()
@@ -944,7 +957,7 @@ impl Render for DebugBar {
                                             .font_weight(gpui_kit::FontWeight::BOLD)
                                             .text_size(px(11.))
                                             .text_color(text)
-                                            .child("Breakpoints"),
+                                            .child(format!("Breakpoints ({})", bps.len())),
                                     ),
                             )
                             .child(
@@ -967,20 +980,20 @@ impl Render for DebugBar {
                                                 .child("No breakpoints"),
                                         )
                                     })
-                                    .children(bps.iter().map(|line| {
-                                        let line = *line;
+                                    .children(bps.iter().enumerate().map(|(index, &(path, line))| {
+                                        let label = path.strip_prefix(&self.workspace).unwrap_or(path);
+                                        let source = path.to_string_lossy().into_owned();
                                         h_flex()
                                             .h(px(28.))
                                             .px_2()
                                             .gap_2()
                                             .items_center()
-                                            .id(("breakpoint", line as usize))
+                                            .id(("breakpoint", index))
                                             .cursor(CursorStyle::PointingHand)
                                             .on_click(cx.listener(move |this: &mut Self, _, window, cx| {
-                                                this.active_line = line;
                                                 this.status = format!("Breakpoint Ln {line}").into();
                                                 this.open_source(
-                                                    this.file_path.clone(),
+                                                    source.clone(),
                                                     line,
                                                     window,
                                                     cx,
@@ -992,14 +1005,15 @@ impl Render for DebugBar {
                                                 div()
                                                     .text_size(px(11.))
                                                     .text_color(text)
-                                                    .child(format!("{}:{}", self.file_path, line)),
+                                                    .truncate()
+                                                    .child(format!("{}:{line}", label.display())),
                                             )
                                     })),
                             ),
                     )
                     .child(
                         v_flex()
-                            .w(px(360.))
+                            .flex_1()
                             .min_w_0()
                             .min_h_0()
                             .p_4()
@@ -1087,8 +1101,9 @@ impl Render for DebugBar {
                                         .as_ref()
                                         .and_then(|source| source.path.as_ref())
                                         .map(|path| path.to_string_lossy().into_owned());
-                                    let source_label = source_path
-                                        .clone()
+                                    let source_label = frame.source.as_ref()
+                                        .and_then(|source| source.path.as_ref())
+                                        .map(|path| path.strip_prefix(&self.workspace).unwrap_or(path).display().to_string())
                                         .or_else(|| {
                                             frame.source.as_ref().and_then(|source| source.name.clone())
                                         })
@@ -1099,6 +1114,7 @@ impl Render for DebugBar {
                                     h_flex()
                                         .min_w_0()
                                         .h(px(32.))
+                                        .flex_shrink_0()
                                         .px_2()
                                         .gap_2()
                                         .items_center()
@@ -1217,13 +1233,15 @@ impl Render for DebugBar {
                                     rows
                                 }))),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(muted)
-                                    .child(status),
-                            ),
                     )
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .child(status),
+            )
     }
 }
 
@@ -1246,7 +1264,12 @@ mod tests {
         let directory = tempfile::tempdir().expect("workspace");
         let proxy = ProxyClient::new_for_test(directory.path().to_path_buf());
         let (bar, cx) = cx.add_window_view(|window, cx| {
-            DebugBar::new(proxy.clone(), "src/main.ts", window, cx)
+            DebugBar::new(
+                proxy.clone(),
+                directory.path().to_str().expect("workspace"),
+                window,
+                cx,
+            )
         });
         bar.update(cx, |bar, cx| bar.handle_shortcut("f5", false, cx));
         let first = proxy.debug().dap_id.expect("session");
@@ -1337,7 +1360,12 @@ mod tests {
         let rpc = proxy.rpc_for_test();
         let notifications = rpc.rx();
         let (bar, cx) = cx.add_window_view(|window, cx| {
-            DebugBar::new(proxy.clone(), "src/main.rs", window, cx)
+            DebugBar::new(
+                proxy.clone(),
+                directory.path().to_str().expect("workspace"),
+                window,
+                cx,
+            )
         });
         let updates = Rc::new(Cell::new(0));
         let _subscription = cx.update(|_, cx| {
@@ -1421,7 +1449,12 @@ mod tests {
         let rpc = proxy.rpc_for_test();
         let messages = rpc.rx();
         let (bar, cx) = cx.add_window_view(|window, cx| {
-            DebugBar::new(proxy.clone(), "src/main.rs", window, cx)
+            DebugBar::new(
+                proxy.clone(),
+                directory.path().to_str().expect("workspace"),
+                window,
+                cx,
+            )
         });
         bar.update(cx, |bar, cx| bar.handle_shortcut("f5", false, cx));
         let ProxyRpc::Notification(ProxyNotification::DapStart { config, .. }) =
@@ -1462,11 +1495,14 @@ mod tests {
             stack_frames: HashMap::from([
                 (
                     thread_id,
-                    vec![
+                    [
                         frame(101, "main", 3),
                         frame(202, "worker", 12),
                         frame(303, "helper", 18),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain((500..560).map(|id| frame(id, "caller", 27)))
+                    .collect(),
                 ),
                 (other_thread_id, vec![frame(404, "other", 27)]),
             ]),
@@ -1474,6 +1510,13 @@ mod tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let toolbar = cx.debug_bounds("debug-toolbar").expect("debug toolbar");
+        let first = cx.debug_bounds("debug-frame-101").expect("first frame");
+        assert!(
+            first.top() >= toolbar.bottom(),
+            "deep stacks must scroll below the toolbar"
+        );
 
         bar.update_in(cx, |bar, window, cx| {
             bar.select_frame(202, window, cx);
