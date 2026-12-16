@@ -1864,6 +1864,125 @@ fn breakpoint_uses_the_current_caret_and_starts_with_all_files(
 }
 
 #[gpui_kit::test]
+fn follow_debug_source_reveals_a_distant_stop_on_first_layout(
+    cx: &mut TestAppContext,
+) {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (shell, cx, proxy) = open_shell(workspace.path(), &["main.rs"], cx);
+    let source = workspace.path().join("caller.rs");
+    std::fs::write(&source, "let x = 1;\n".repeat(315)).expect("caller");
+    let config = proxy
+        .stored_configs()
+        .into_iter()
+        .next()
+        .expect("debug configuration");
+    assert!(proxy.dap_start(config, Default::default()));
+    let thread = serde_json::from_value(serde_json::json!(51)).expect("thread");
+    let frame = serde_json::from_value(serde_json::json!({
+        "id":101,"name":"main","line":224,"column":1,"source":{"path":source}
+    }))
+    .expect("frame");
+    proxy.route_core(ahead_rpc::core::CoreNotification::DapStopped {
+        dap_id: proxy.debug().dap_id.expect("session"),
+        stopped: serde_json::from_value(
+            serde_json::json!({"threadId":51,"reason":"step"}),
+        )
+        .expect("stop"),
+        stack_frames: std::collections::HashMap::from([(thread, vec![frame])]),
+        variables: Vec::new(),
+    });
+    shell.update_in(cx, |shell, window, cx| {
+        shell.follow_debug_source(
+            source.to_string_lossy().into_owned(),
+            224,
+            window,
+            cx,
+        );
+    });
+    for _ in 0..4 {
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+    shell.read_with(cx, |shell, cx| {
+        let editor = shell.code.read(cx).editor.read(cx);
+        let rows = editor.visible_row_range().expect("editor viewport");
+        assert!(rows.contains(&223), "stop must be visible, got {rows:?}");
+        assert_eq!(editor.cursor(), 0);
+    });
+    assert!(cx.debug_bounds("debug-execution-224").is_some());
+}
+
+#[gpui_kit::test]
+fn follow_debug_source_preserves_the_caret_and_respects_teaching(
+    cx: &mut TestAppContext,
+) {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (shell, cx, _) = open_shell(workspace.path(), &["main.rs", "second.rs"], cx);
+    shell.update_in(cx, |shell, window, cx| {
+        let first = shell.code.clone();
+        first
+            .read(cx)
+            .editor
+            .clone()
+            .update(cx, |editor, cx| editor.set_selected_range(3..3, cx));
+        let other = shell
+            .code_tabs
+            .iter()
+            .find(|code| **code != first)
+            .expect("second tab")
+            .clone();
+        let path = other.read(cx).file_path.clone();
+        shell.session.update(cx, |session, _| {
+            session.active_task_intent = ahead_rpc::ahead::TaskIntent::Teaching
+        });
+        shell.follow_debug_source(path.clone(), 1, window, cx);
+        assert_eq!(shell.code.entity_id(), first.entity_id());
+        shell.session.update(cx, |session, _| {
+            session.active_task_intent = ahead_rpc::ahead::TaskIntent::Assistance
+        });
+        shell.follow_debug_source(path, 1, window, cx);
+        assert_eq!(shell.code.entity_id(), other.entity_id());
+        shell.follow_debug_source(first.read(cx).file_path.clone(), 1, window, cx);
+        assert_eq!(shell.code.entity_id(), first.entity_id());
+        assert_eq!(first.read(cx).editor.read(cx).cursor(), 3);
+    });
+}
+
+#[gpui_kit::test]
+fn workspace_shortcuts_replace_the_last_closed_file(cx: &mut TestAppContext) {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (shell, cx, _) = open_shell(workspace.path(), &["main.rs"], cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.code_tabs.clear();
+        shell.show_code(window, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let bounds = cx
+        .debug_bounds("workspace-find-files")
+        .expect("find action");
+    cx.simulate_click(
+        gpui_kit::point(bounds.left() + gpui_kit::px(30.), bounds.center().y),
+        Default::default(),
+    );
+    cx.run_until_parked();
+    shell.update_in(cx, |shell, window, cx| {
+        assert!(
+            shell
+                .search
+                .read(cx)
+                .query
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        assert!(shell.code_tabs.is_empty());
+    });
+}
+
+#[gpui_kit::test]
 fn search_command_focuses_the_query_on_open_and_return(cx: &mut TestAppContext) {
     let workspace = tempfile::tempdir().expect("workspace");
     let (shell, cx, _) = open_shell(workspace.path(), &["main.rs"], cx);

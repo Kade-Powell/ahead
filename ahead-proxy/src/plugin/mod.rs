@@ -1354,6 +1354,7 @@ impl PluginCatalogRpcHandler {
         path: &Path,
         input: String,
         position: Position,
+        context: Option<CompletionContext>,
     ) {
         let uri = Url::from_file_path(path).unwrap();
         let method = Completion::METHOD;
@@ -1364,10 +1365,10 @@ impl PluginCatalogRpcHandler {
             },
             work_done_progress_params: WorkDoneProgressParams::default(),
             partial_result_params: PartialResultParams::default(),
-            context: Some(CompletionContext {
+            context: Some(context.unwrap_or(CompletionContext {
                 trigger_kind: CompletionTriggerKind::INVOKED,
                 trigger_character: None,
-            }),
+            })),
         };
 
         let core_rpc = self.core_rpc.clone();

@@ -8329,6 +8329,14 @@ It also passed four source-matched app regressions: directory launch,
       interrupt an already-running libgit2 calculation. Add a shared HEAD
       baseline cache or cancellable worker if measurements require it.
 - [ ] Finish native LSP editor acceptance against the existing proxy/RPC path.
+      Measure first keystroke to painted suggestions and Tab to painted edit
+      in `ahead-app/src/code_panel.rs` on cold and warm real workspaces.
+      Record median and p95 while indexing. Check whether Tab during an
+      in-flight detail request still sends a second resolve. Proxy round trips
+      and UTF-16 conversion timings do not include input or rendering.
+      In the Python smoke fixture, hover the unresolved `doub` while the
+      completion list is open. Prevent the diagnostic tooltip from covering
+      the bottom suggestion and verify it returns after dismissing the list.
       The disposable protocol smoke now passes across Rust, TypeScript,
       JavaScript and Python. Use the native editor to verify completion
       filtering, type details, insertion/undo and above-caret placement;

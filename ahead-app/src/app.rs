@@ -788,6 +788,101 @@ impl AgentWorkspacePanel {
     }
 }
 
+struct WorkspaceShortcuts {
+    focus: FocusHandle,
+    shell: WeakEntity<Shell>,
+}
+
+impl BasePanel for WorkspaceShortcuts {
+    fn panel_name(&self) -> &'static str {
+        "ahead_workspace_shortcuts"
+    }
+}
+
+impl Panel for WorkspaceShortcuts {
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        "Get Started"
+    }
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        None
+    }
+}
+
+impl EventEmitter<PanelEvent> for WorkspaceShortcuts {}
+
+impl Focusable for WorkspaceShortcuts {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for WorkspaceShortcuts {
+    fn render(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let actions = [
+            (
+                "quick-open",
+                IconName::File,
+                "Quick Open",
+                shortcut_hint("⌘P", "Ctrl+P"),
+                ShellShortcut::QuickOpen,
+            ),
+            (
+                "find-files",
+                IconName::Search,
+                "Find in Files",
+                shortcut_hint("⌘⇧F", "Ctrl+Shift+F"),
+                ShellShortcut::Search,
+            ),
+            (
+                "commands",
+                IconName::Terminal,
+                "Command Palette",
+                shortcut_hint("⌘⇧P", "Ctrl+Shift+P"),
+                ShellShortcut::CommandPalette,
+            ),
+        ];
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .track_focus(&self.focus)
+            .child(div().mb_3().child(ahead_icon(px(48.), cx)))
+            .children(actions.into_iter().map(|(id, icon, label, hint, command)| {
+                let shell = self.shell.clone();
+                h_flex()
+                    .w(px(250.))
+                    .items_center()
+                    .justify_between()
+                    .debug_selector(move || format!("workspace-{id}"))
+                    .child(
+                        Button::new(id)
+                            .ghost()
+                            .icon(icon)
+                            .label(label)
+                            .tooltip(format!("{label} ({hint})"))
+                            .on_click(move |_, window, cx| {
+                                if let Err(error) = shell.update(cx, |shell, cx| {
+                                    shell.run_shell_command(command, window, cx)
+                                }) {
+                                    eprintln!("Could not run {label}: {error}");
+                                }
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(hint),
+                    )
+            }))
+    }
+}
+
 impl BasePanel for AgentWorkspacePanel {
     fn panel_name(&self) -> &'static str {
         "ahead_agent_workspace"
@@ -2288,8 +2383,19 @@ impl Shell {
                 .position(|code| code.entity_id() == active_code_id)
                 .unwrap_or(0)
         };
+        let shortcuts = (self.code_tabs.is_empty() && open_center_panels.is_empty())
+            .then(|| {
+                let shell = cx.weak_entity();
+                cx.new(|cx| WorkspaceShortcuts {
+                    shell,
+                    focus: cx.focus_handle(),
+                })
+            });
         self.area.update(cx, |area, cx| {
             let mut left_tabs = DockLayout::tabs();
+            if let Some(shortcuts) = shortcuts {
+                left_tabs = left_tabs.panel_view(panel_handle(shortcuts), cx);
+            }
             for code in left_code_tabs {
                 left_tabs = left_tabs.panel_view(panel_handle(code), cx);
             }
@@ -2720,6 +2826,62 @@ impl Shell {
         };
         if let Some(destination) = destination {
             self.open_file_request(destination, window, cx);
+        }
+    }
+
+    fn follow_debug_source(
+        &mut self,
+        path: String,
+        line: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chat_zoomed
+            || window.has_active_dialog(cx)
+            || self.session.read(cx).active_task_intent
+                == ahead_rpc::ahead::TaskIntent::Teaching
+        {
+            return;
+        }
+        // Check containment after resolving links, but keep the adapter's path
+        // for breakpoint and execution markers (e.g. /var vs /private/var).
+        let workspace = std::path::Path::new(&self.explorer.read(cx).root);
+        let source = workspace.join(path);
+        let Ok(root) = workspace.canonicalize() else {
+            return;
+        };
+        if canonical_workspace_file(&root, &source).is_err() {
+            return;
+        }
+        let active = self.code_tabs.contains(&self.code)
+            && same_file_path(
+                std::path::Path::new(&self.code.read(cx).file_path),
+                &source,
+            );
+        if !active || self.active_center_panel.is_some() {
+            let focus = window
+                .focused(cx)
+                .filter(|_| !self.code.read(cx).focus.contains_focused(window, cx));
+            self.open_file_request(
+                crate::ross::OpenRequest {
+                    path: source.to_string_lossy().into_owned(),
+                    permanent: true,
+                    location: None,
+                },
+                window,
+                cx,
+            );
+            if let Some(focus) = focus {
+                window.focus(&focus, cx);
+            }
+        }
+        if same_file_path(
+            std::path::Path::new(&self.code.read(cx).file_path),
+            &source,
+        ) {
+            self.code.update(cx, |code, cx| {
+                code.reveal_execution_line(line, cx);
+            });
         }
     }
 
@@ -6126,6 +6288,12 @@ pub fn launch() {
                             _ = shell_for_close.update(cx, |shell, cx| {
                                 shell.new_terminal(window, cx);
                             });
+                        });
+                        let follow_shell = shell_for_navigation.clone();
+                        debug_bar.set_follow_handler(move |path, line, window, cx| {
+                            if let Err(error) = follow_shell.update(cx, |shell,cx|shell.follow_debug_source(path,line,window,cx)) {
+                                eprintln!("Could not reveal debugger source: {error}");
+                            }
                         });
                         debug_bar.set_source_navigation_handler(
                             move |path, line, window, cx| {

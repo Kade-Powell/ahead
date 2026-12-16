@@ -70,6 +70,15 @@ pub struct LspClient {
 }
 
 impl PluginServerHandler for LspClient {
+    fn completion_triggers(&self) -> &[String] {
+        self.host
+            .server_capabilities
+            .completion_provider
+            .as_ref()
+            .and_then(|options| options.trigger_characters.as_deref())
+            .unwrap_or_default()
+    }
+
     fn method_registered(&mut self, method: &str) -> bool {
         self.host.method_registered(method)
     }

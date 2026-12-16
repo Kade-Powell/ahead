@@ -58,6 +58,7 @@ use ahead_rpc::style::LineStyle;
 const SHARED_DRAFT_PREFIX: &str = ".ahead/shared-drafts";
 const GIT_METADATA_REFRESH_DEBOUNCE: Duration = Duration::from_millis(600);
 const MERGE_CONFLICT_REFRESH_DEBOUNCE: Duration = Duration::from_millis(75);
+const COLD_COMPLETION_TIMEOUT: Duration = Duration::from_secs(3);
 const LSP_RESPONSE_TIMEOUT: Duration = Duration::from_millis(1500);
 const LOCAL_COMPLETION_PREVIEW_DELAY: Duration = Duration::from_millis(80);
 const NULL_COMPLETION_RETRY_DELAY: Duration = Duration::from_millis(200);
@@ -207,6 +208,12 @@ pub(crate) fn is_shared_draft_path(path: &std::path::Path) -> bool {
     path.starts_with(SHARED_DRAFT_PREFIX)
 }
 
+#[derive(PartialEq, Eq)]
+enum CompletionDetail {
+    Requested,
+    Resolved,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CompletionContext {
     generation: u64,
@@ -237,7 +244,16 @@ fn completion_cache_matches(
     query: &str,
 ) -> bool {
     !cache.batch.is_incomplete
-        && cache.path.as_path() == path
+        && extends_completion_query(cache, path, position, query)
+}
+
+fn extends_completion_query(
+    cache: &CompletionCache,
+    path: &std::path::Path,
+    position: lsp_types::Position,
+    query: &str,
+) -> bool {
+    cache.path.as_path() == path
         && cache.line == position.line
         && cache.start_character
             == position
@@ -786,7 +802,7 @@ pub struct CodePanel {
     completion_cache: Option<CompletionCache>,
     completion_context: Option<CompletionContext>,
     pending_completion_after_server_start: Option<PendingCompletionAfterServerStart>,
-    completion_details_requested: HashSet<usize>,
+    completion_details: std::collections::HashMap<usize, CompletionDetail>,
     snippet_session: Option<SnippetSession>,
     extension_comment_variables: Option<lsp_snippet::CommentVariables>,
     extension_language_name: Option<SharedString>,
@@ -854,6 +870,7 @@ pub struct CodePanel {
     git_task_key: Option<GitStateKey>,
     git_task: Option<Task<()>>,
     pending_git_hunk_reveal: Option<u32>,
+    pending_execution_line: Option<u32>,
     hovered_breakpoint_line: Option<u32>,
     expanded_hunk_start: Option<u32>,
     git_diff_preview: Option<GitDiffPreview>,
@@ -861,6 +878,7 @@ pub struct CodePanel {
     /// Invalidates asynchronous completion/FIM results after edits or file switches.
     pub request_generation: u64,
     completion_request_id: u64,
+    completion_server_warm: bool,
     pending_proxy_completion_request: Option<usize>,
     format_request_id: u64,
     suppress_completion_for_next_edit: bool,
@@ -1048,15 +1066,20 @@ impl CodePanel {
                     }
                     let position = this.cursor_position(cx);
                     let caret = this.editor.read(cx).cursor();
-                    let reuse_completion_cache = !suppress_completion
-                        && this.completion_cache.as_ref().is_some_and(|cache| {
-                            completion_cache_matches(
-                                cache,
-                                &this.proxy_path(),
-                                position,
-                                &rope_completion_query(&text, caret),
-                            )
+                    let matching_cache =
+                        this.completion_cache.as_ref().filter(|cache| {
+                            !suppress_completion
+                                && extends_completion_query(
+                                    cache,
+                                    &this.proxy_path(),
+                                    position,
+                                    &rope_completion_query(&text, caret),
+                                )
                         });
+                    let reuse_completion_cache = matching_cache
+                        .is_some_and(|cache| !cache.batch.is_incomplete);
+                    let retrigger = matching_cache
+                        .is_some_and(|cache| cache.batch.is_incomplete);
                     if !reuse_completion_cache {
                         this.completion_cache = None;
                     }
@@ -1082,17 +1105,20 @@ impl CodePanel {
                             && this.shared_conflict.is_none()
                             && this.shared_session_id.is_none()
                         {
+                            let previous = text.chars_at(caret).reversed().next();
                             let should_complete =
-                                text.chars_at(caret).reversed().next().is_some_and(
-                                    |character| {
-                                        character.is_alphanumeric()
-                                            || matches!(character, '_' | ':' | '.')
-                                    },
-                                );
+                                previous.is_some_and(|character| {
+                                    character.is_alphanumeric()
+                                        || matches!(character, '_' | ':' | '.')
+                                });
                             proxy
                                 .update_editor_rope(this.proxy_path(), text.clone());
                             if should_complete && !suppress_completion {
-                                this.request_proxy_completions(cx, false);
+                                let context =
+                                    typed_completion_context(previous, retrigger);
+                                this.request_completions_with_context(
+                                    cx, false, context,
+                                );
                             }
                             this.schedule_signature_help(position, cx);
                         }
@@ -1196,7 +1222,7 @@ impl CodePanel {
             completion_cache: None,
             completion_context: None,
             pending_completion_after_server_start: None,
-            completion_details_requested: HashSet::new(),
+            completion_details: Default::default(),
             snippet_session: None,
             extension_comment_variables: None,
             extension_language_name: None,
@@ -1258,12 +1284,14 @@ impl CodePanel {
             git_task_key: None,
             git_task: None,
             pending_git_hunk_reveal: None,
+            pending_execution_line: None,
             hovered_breakpoint_line: None,
             expanded_hunk_start: None,
             git_diff_preview: None,
             expand_first_git_hunk_after_refresh: false,
             request_generation: 0,
             completion_request_id: 0,
+            completion_server_warm: false,
             pending_proxy_completion_request: None,
             format_request_id: 0,
             suppress_completion_for_next_edit: false,
@@ -2167,7 +2195,7 @@ impl CodePanel {
                 self.completions.clear();
                 self.completion_cache = None;
                 self.completion_context = None;
-                self.completion_details_requested.clear();
+                self.completion_details.clear();
                 self.show_completions = false;
                 self.clear_ghost_prediction();
                 self.hover_text = None;
@@ -2245,6 +2273,7 @@ impl CodePanel {
         let was_markdown_preview = self.show_markdown_preview;
 
         self.file_path = new_path.clone();
+        self.completion_server_warm = false;
         self.file_error = None;
         self.external_file_missing = false;
         self.show_markdown_preview =
@@ -2261,7 +2290,7 @@ impl CodePanel {
         self.completions.clear();
         self.completion_cache = None;
         self.completion_context = None;
-        self.completion_details_requested.clear();
+        self.completion_details.clear();
         self.show_completions = false;
         self.completion_caret_top = None;
         self.completion_caret_left = None;
@@ -2371,7 +2400,7 @@ impl CodePanel {
         self.completions.clear();
         self.completion_cache = None;
         self.completion_context = None;
-        self.completion_details_requested.clear();
+        self.completion_details.clear();
     }
 
     pub(crate) fn recovery_id(&self) -> &str {
@@ -3196,6 +3225,7 @@ impl CodePanel {
         });
         self.loading = false;
         self.file_path = path.to_string();
+        self.completion_server_warm = false;
         self.saved_rev = 0;
         self.dirty_rev = 0;
         self.saved_text = self.editor.read(cx).text().clone();
@@ -3207,7 +3237,7 @@ impl CodePanel {
         self.completions.clear();
         self.completion_cache = None;
         self.completion_context = None;
-        self.completion_details_requested.clear();
+        self.completion_details.clear();
         self.clear_ghost_prediction();
         self.hover_text = None;
         self.signature_request_id = self.signature_request_id.wrapping_add(1);
@@ -3377,6 +3407,45 @@ impl CodePanel {
         Ok(())
     }
 
+    pub(crate) fn reveal_execution_line(
+        &mut self,
+        line: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_execution_line = Some(line);
+        cx.notify();
+    }
+
+    fn scroll_to_pending_stop(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(line) = self.pending_execution_line.take() else {
+            return;
+        };
+        let row = line.saturating_sub(1) as usize;
+        // The shell can select a new tab before its editor has ever rendered.
+        // Schedule from this render so the first layout precedes the scroll.
+        if self.editor.read(cx).line_height().is_none() {
+            cx.on_next_frame(window, move |panel, _, cx| {
+                if panel.proxy.as_ref().is_some_and(|proxy| {
+                    proxy.debug_gutter(std::path::Path::new(&panel.file_path)).1
+                        == Some(line)
+                }) {
+                    panel.scroll_to_source_line(row, cx);
+                }
+            });
+        } else if !self
+            .editor
+            .read(cx)
+            .visible_row_range()
+            .is_some_and(|visible| visible.contains(&row))
+        {
+            self.scroll_to_source_line(row, cx);
+        }
+    }
+
     fn scroll_to_source_line(&self, line: usize, cx: &mut Context<Self>) {
         self.editor.update(cx, |state, cx| {
             let line_height = state.line_height().unwrap_or(px(16.));
@@ -3430,7 +3499,7 @@ impl CodePanel {
 
     fn cursor_position(&self, cx: &App) -> lsp_types::Position {
         let editor = self.editor.read(cx);
-        lsp_cursor_position(editor.text(), editor.cursor_position())
+        lsp_cursor_position(editor.text(), editor.cursor())
     }
 
     fn sync_proxy_diagnostics(&mut self, cx: &mut App) {
@@ -4020,6 +4089,15 @@ impl CodePanel {
         cx: &mut Context<Self>,
         retried_after_null: bool,
     ) {
+        self.request_completions_with_context(cx, retried_after_null, None);
+    }
+
+    fn request_completions_with_context(
+        &mut self,
+        cx: &mut Context<Self>,
+        retried_after_null: bool,
+        context: Option<lsp_types::CompletionContext>,
+    ) {
         let Some(proxy) = self.proxy.clone() else {
             return;
         };
@@ -4049,13 +4127,14 @@ impl CodePanel {
             .map(|cache| cache.batch.clone())
         {
             if self.show_completions {
-                self.completions = rank_completions(&self.completions, &query);
+                let filtered = rank_completions(&self.completions, &query);
+                self.selected_completion = self.matching_completion_index(&filtered);
+                self.completions = filtered;
                 self.show_completions = !self.completions.is_empty();
                 self.completion_context = self
                     .show_completions
                     .then(|| self.current_completion_context(cx));
-                self.selected_completion = 0;
-                self.completion_details_requested.clear();
+                self.completion_details.clear();
                 self.completion_caret_top = None;
                 self.completion_caret_left = None;
                 self.completion_available_width = None;
@@ -4089,12 +4168,17 @@ impl CodePanel {
             .detach();
             return;
         }
-        let mut prefix = source.slice_line(pos.line as usize).to_string();
-        if prefix.ends_with('\r') {
-            prefix.pop();
-        }
-        let (proxy_request_id, rx) = proxy.request_completions(path, pos, prefix);
+        // The server already has the versioned document. Only the query is
+        // echoed through the completion RPC, even on very long lines.
+        let (proxy_request_id, rx) =
+            proxy.request_completions(path, pos, query.clone(), context);
         self.pending_proxy_completion_request = Some(proxy_request_id);
+        // A server can report ready before it has indexed this document.
+        let timeout = if self.completion_server_warm {
+            LSP_RESPONSE_TIMEOUT
+        } else {
+            COLD_COMPLETION_TIMEOUT
+        };
         if query.chars().count() >= 2 {
             let local_source = source.clone();
             let local_query = query.clone();
@@ -4103,6 +4187,15 @@ impl CodePanel {
                 cx.background_executor()
                     .timer(LOCAL_COMPLETION_PREVIEW_DELAY)
                     .await;
+                if !this
+                    .read_with(cx, |panel, _| {
+                        panel.pending_proxy_completion_request
+                            == Some(proxy_request_id)
+                    })
+                    .unwrap_or(false)
+                {
+                    return;
+                }
                 let items = cx
                     .background_spawn(async move {
                         rank_completions_with_local_words(
@@ -4139,7 +4232,7 @@ impl CodePanel {
         cx.spawn(async move |this, cx| {
             let mut reply = std::pin::pin!(rx.recv());
             let mut deadline =
-                std::pin::pin!(cx.background_executor().timer(LSP_RESPONSE_TIMEOUT));
+                std::pin::pin!(cx.background_executor().timer(timeout));
             let response = std::future::poll_fn(|cx| {
                 use std::task::Poll;
                 if let Poll::Ready(response) = reply.as_mut().poll(cx) {
@@ -4175,11 +4268,26 @@ impl CodePanel {
                     Some(LspCompletionBatch::default())
                 }
             };
-            let _ = this.update(cx, |this, _| {
-                if this.pending_proxy_completion_request == Some(proxy_request_id) {
+            let current = this
+                .update(cx, |this, _| {
+                    if this.pending_proxy_completion_request
+                        != Some(proxy_request_id)
+                    {
+                        return false;
+                    }
                     this.pending_proxy_completion_request = None;
-                }
-            });
+                    if response
+                        .as_ref()
+                        .is_some_and(|batch| !batch.items.is_empty())
+                    {
+                        this.completion_server_warm = true;
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !current {
+                return;
+            }
             if response.is_none() && !retried_after_null {
                 cx.background_executor()
                     .timer(NULL_COMPLETION_RETRY_DELAY)
@@ -4321,14 +4429,34 @@ impl CodePanel {
         }
     }
 
+    fn matching_completion_index(&self, items: &[LspCompletion]) -> usize {
+        if !self.show_completions {
+            return 0;
+        }
+        let Some(current) = self.completions.get(self.selected_completion) else {
+            return 0;
+        };
+        items
+            .iter()
+            .position(|candidate| {
+                candidate.item.label == current.item.label
+                    && (current.plugin_id == ahead_rpc::plugin::PluginId(0)
+                        || (candidate.plugin_id == current.plugin_id
+                            && candidate.item.kind == current.item.kind
+                            && candidate.item.sort_text == current.item.sort_text))
+            })
+            .unwrap_or_default()
+    }
+
     fn set_completion_items(
         &mut self,
         items: Vec<LspCompletion>,
         status: &'static str,
         cx: &mut Context<Self>,
     ) {
+        self.selected_completion = self.matching_completion_index(&items);
         self.completions = items;
-        self.completion_details_requested.clear();
+        self.completion_details.clear();
         self.completion_caret_top = None;
         self.completion_caret_left = None;
         self.completion_available_width = None;
@@ -4338,8 +4466,7 @@ impl CodePanel {
             self.cancel_pending_inline();
             self.clear_ghost_prediction();
             self.completion_context = Some(self.current_completion_context(cx));
-            self.selected_completion = 0;
-            self.request_visible_completion_details(cx);
+            self.request_completion_detail(self.selected_completion, cx);
             self.status = status.into();
         } else {
             self.completion_context = None;
@@ -4347,9 +4474,7 @@ impl CodePanel {
     }
 
     fn request_completion_detail(&mut self, index: usize, cx: &mut Context<Self>) {
-        if !self.show_completions
-            || self.completion_details_requested.contains(&index)
-        {
+        if !self.show_completions || self.completion_details.contains_key(&index) {
             return;
         }
         let (Some(proxy), Some(context), Some(completion)) = (
@@ -4372,7 +4497,8 @@ impl CodePanel {
         }
         let original_plugin_id = completion.plugin_id;
         let original_item = completion.item.clone();
-        self.completion_details_requested.insert(index);
+        self.completion_details
+            .insert(index, CompletionDetail::Requested);
         let receiver = proxy.resolve_completion(completion);
         cx.spawn(async move |this, cx| {
             // Await the reply on the foreground task: a blocking channel recv
@@ -4398,6 +4524,8 @@ impl CodePanel {
                                 && completion.item == original_item
                             {
                                 completion.item = item;
+                                this.completion_details
+                                    .insert(index, CompletionDetail::Resolved);
                                 cx.notify();
                             }
                         }
@@ -4411,12 +4539,6 @@ impl CodePanel {
             }
         })
         .detach();
-    }
-
-    fn request_visible_completion_details(&mut self, cx: &mut Context<Self>) {
-        for index in 0..self.completions.len().min(MAX_COMPLETION_SUGGESTIONS) {
-            self.request_completion_detail(index, cx);
-        }
     }
 
     fn select_completion(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -5071,6 +5193,8 @@ impl CodePanel {
             return;
         }
         if completion.plugin_id != ahead_rpc::plugin::PluginId(0)
+            && self.completion_details.get(&self.selected_completion)
+                != Some(&CompletionDetail::Resolved)
             && let Some(proxy) = &self.proxy
         {
             let plugin_id = completion.plugin_id;
@@ -6691,19 +6815,33 @@ fn adapt_cached_completion_item(
     }
 }
 
-fn lsp_cursor_position(
-    text: &Rope,
-    position: gpui_kit::component::input::Position,
-) -> lsp_types::Position {
-    lsp_types::Position {
-        line: position.line,
-        character: text
-            .slice_line(position.line as usize)
-            .chars()
-            .take(position.character as usize)
-            .map(|character| character.len_utf16() as u32)
-            .sum(),
-    }
+fn lsp_cursor_position(text: &Rope, caret: usize) -> lsp_types::Position {
+    let line = text.byte_to_line_idx(caret, ropey::LineType::LF);
+    let start = text.line_to_byte_idx(line, ropey::LineType::LF);
+    let column = text.byte_to_utf16_idx(caret) - text.byte_to_utf16_idx(start);
+    lsp_types::Position::new(line as u32, column as u32)
+}
+
+fn typed_completion_context(
+    previous: Option<char>,
+    retrigger: bool,
+) -> Option<lsp_types::CompletionContext> {
+    use lsp_types::CompletionTriggerKind;
+    let (trigger_kind, trigger_character) = match previous {
+        Some(character @ ('.' | ':')) => (
+            CompletionTriggerKind::TRIGGER_CHARACTER,
+            Some(character.to_string()),
+        ),
+        _ if retrigger => (
+            CompletionTriggerKind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS,
+            None,
+        ),
+        _ => return None,
+    };
+    Some(lsp_types::CompletionContext {
+        trigger_kind,
+        trigger_character,
+    })
 }
 
 fn rope_completion_query(text: &Rope, caret: usize) -> String {
@@ -6829,6 +6967,14 @@ fn compare_ranked_completions<T: Ord>(
                 .cmp(&left.item.preselect.unwrap_or(false))
         })
         .then_with(|| {
+            // Local candidates are already ordered by proximity to the caret.
+            match (left.plugin_id.0 == 0, right.plugin_id.0 == 0) {
+                (true, true) => return left_index.cmp(right_index),
+                (local_left, local_right) if local_left != local_right => {
+                    return local_left.cmp(&local_right);
+                }
+                _ => {}
+            }
             left.item
                 .sort_text
                 .as_deref()
@@ -6901,7 +7047,6 @@ fn local_word_completions(
         .collect::<HashSet<_>>();
     let folded_query = (!query.is_ascii()).then(|| query.to_lowercase());
     let mut seen = HashSet::new();
-    let mut word = String::new();
     let mut completions = Vec::new();
     let line_count = text.len_lines(ropey::LineType::LF);
     let Some(caret_line) = usize::try_from(position.line)
@@ -6921,8 +7066,8 @@ fn local_word_completions(
     } else {
         text.line_to_byte_idx(end_line, ropey::LineType::LF)
     };
+    let caret = rope_caret_byte_offset(text, position).unwrap_or(row_start);
     let (start, end) = if text.len() > MAX_LOCAL_COMPLETION_SEARCH_BYTES {
-        let caret = rope_caret_byte_offset(text, position).unwrap_or(row_start);
         let byte_start = text.floor_char_boundary(
             caret.saturating_sub(MAX_LOCAL_COMPLETION_SEARCH_BYTES / 2),
         );
@@ -6935,15 +7080,33 @@ fn local_word_completions(
     } else {
         (row_start, row_end)
     };
-    for character in text.slice(start..end).chars().chain(std::iter::once(' ')) {
-        if character.is_alphanumeric() || character == '_' {
-            word.push(character);
+    // Borrow words from one bounded window. Walking outwards keeps a dense
+    // file's first 64 matches from crowding out names beside the cursor.
+    let window = text.slice(start..end).to_string();
+    let delimiter =
+        |character: char| !character.is_alphanumeric() && character != '_';
+    let split = window[caret - start..]
+        .find(delimiter)
+        .map_or(window.len(), |offset| caret - start + offset);
+    let (before, after) = window.split_at(split);
+    let mut preceding = before
+        .rsplit(delimiter)
+        .filter(|word| !word.is_empty() && *word != query);
+    let mut following = after
+        .split(delimiter)
+        .filter(|word| !word.is_empty() && *word != query);
+    let mut prefer_before = false;
+    while let Some(candidate) = {
+        prefer_before = !prefer_before;
+        if prefer_before {
+            preceding.next().or_else(|| following.next())
+        } else {
+            following.next().or_else(|| preceding.next())
+        }
+    } {
+        if candidate.len() > 128 {
             continue;
         }
-        if word.is_empty() {
-            continue;
-        }
-        let candidate = std::mem::take(&mut word);
         let matches = if let Some(folded_query) = folded_query.as_deref() {
             candidate.to_lowercase().starts_with(folded_query)
         } else {
@@ -6951,18 +7114,13 @@ fn local_word_completions(
                 .get(..query.len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(query))
         };
-        if candidate.len() > 128
-            || candidate == query
-            || !matches
-            || existing.contains(candidate.as_str())
-            || !seen.insert(candidate.clone())
-        {
+        if !matches || existing.contains(candidate) || !seen.insert(candidate) {
             continue;
         }
         completions.push(LspCompletion {
             plugin_id: ahead_rpc::plugin::PluginId(0),
             item: lsp_types::CompletionItem {
-                label: candidate,
+                label: candidate.to_owned(),
                 kind: Some(lsp_types::CompletionItemKind::TEXT),
                 detail: Some("Current file".into()),
                 ..Default::default()
@@ -6972,6 +7130,9 @@ fn local_word_completions(
             break;
         }
     }
+    // Keep proximity order within each group. A sentence in a nearby comment
+    // should not outrank an identifier with the exact casing the user typed.
+    completions.sort_by_key(|item| !item.item.label.starts_with(query));
     completions
 }
 
@@ -7085,12 +7246,30 @@ fn completion_item_detail(item: &lsp_types::CompletionItem) -> Option<String> {
     .flatten()
     .map(str::trim)
     .filter(|detail| !detail.is_empty() && *detail != item.label);
-    explicit_details
+    let compact = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(signature) = explicit_details
         .clone()
         .find(|detail| completion_detail_looks_like_signature(detail))
         .or_else(|| completion_documentation_signature(item))
-        .or_else(|| explicit_details.next())
-        .map(|detail| detail.split_whitespace().collect::<Vec<_>>().join(" "))
+    {
+        return Some(compact(signature));
+    }
+    // Identical labels can import different symbols, e.g. token and tokenize.
+    let origin = item
+        .label_details
+        .as_ref()
+        .and_then(|details| details.description.as_deref())
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty() && *value != item.label && !value.contains("](")
+        });
+    match (explicit_details.next(), origin) {
+        (Some(detail), Some(origin)) if detail != origin => {
+            Some(format!("{} · {}", compact(detail), compact(origin)))
+        }
+        (Some(detail), _) => Some(compact(detail)),
+        (None, origin) => origin.map(compact),
+    }
 }
 
 fn completion_detail_looks_like_signature(detail: &str) -> bool {
@@ -7121,29 +7300,22 @@ fn rope_caret_byte_offset(
     text: &ropey::Rope,
     position: lsp_types::Position,
 ) -> Option<usize> {
-    let Some(line) = text.get_line(position.line as usize, ropey::LineType::LF)
-    else {
-        return None;
-    };
-    let mut column_utf16 = 0;
-    let mut line_bytes = 0;
-    for character in line.chars() {
-        if matches!(character, '\r' | '\n') {
-            break;
-        }
-        if column_utf16 >= position.character {
-            break;
-        }
-        column_utf16 += character.len_utf16() as u32;
-        line_bytes += character.len_utf8();
-    }
-    if column_utf16 != position.character {
+    let row = position.line as usize;
+    let line = text.get_line(row, ropey::LineType::LF)?;
+    let column = position.character as usize;
+    if column > line.len_utf16() {
         return None;
     }
-    Some(
-        text.line_to_byte_idx(position.line as usize, ropey::LineType::LF)
-            + line_bytes,
-    )
+    let offset = line.utf16_to_byte_idx(column);
+    // Reject split surrogate pairs and positions inside or beyond a CRLF.
+    if line.byte_to_utf16_idx(offset) != column
+        || offset.checked_sub(1).is_some_and(|previous| {
+            matches!(line.get_byte(previous), Some(b'\r' | b'\n'))
+        })
+    {
+        return None;
+    }
+    Some(text.line_to_byte_idx(row, ropey::LineType::LF) + offset)
 }
 
 fn has_unclosed_parenthesis_before_cursor(
@@ -7644,6 +7816,7 @@ impl Render for CodePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.scroll_to_pending_stop(window, cx);
         if let Some(error) = &self.file_error {
             return v_flex()
                 .id("file-open-error")
@@ -7842,12 +8015,10 @@ impl Render for CodePanel {
         let ruler_column = self.preferred_line_length;
         let ruler_color = cx.theme().muted_foreground.opacity(0.35);
         let ruler_fallback_advance = cx.theme().mono_font_size * 0.6;
-        let breakpoints = self
+        let (breakpoints, execution_line) = self
             .proxy
             .as_ref()
-            .map(|proxy| {
-                proxy.breakpoints_for(std::path::Path::new(&self.file_path))
-            })
+            .map(|proxy| proxy.debug_gutter(std::path::Path::new(&self.file_path)))
             .unwrap_or_default();
         let cursor_position = self.cursor_position(cx);
         let completion_query = self
@@ -8504,6 +8675,7 @@ impl Render for CodePanel {
                                         let hunk = hunk_lines.get(&ln).copied();
                                         let is_deleted = deleted_lines.contains(&ln);
                                         let is_bp = breakpoints.contains(&ln);
+                                        let is_execution = execution_line == Some(ln);
                                         let is_agent = actor_lines.contains(&ln);
                                         let is_pointer = pointer_line == Some(ln);
                                         let comment_count = comment_starts.get(&ln).copied().unwrap_or(0);
@@ -8519,6 +8691,10 @@ impl Render for CodePanel {
                                                 && comment_count == 0;
                                         h_flex()
                                             .id(("gutter", ln as usize))
+                                            .when(is_execution, |row| {
+                                                row.bg(cx.theme().warning.opacity(0.30))
+                                                    .debug_selector(move || format!("debug-execution-{ln}"))
+                                            })
                                             .h(line_height)
                                             .w(px(EDITOR_GUTTER_WIDTH))
                                             .flex_shrink_0()
@@ -8628,15 +8804,16 @@ impl Render for CodePanel {
                                                         format!("Add breakpoint (F9) · line {ln}")
                                                     })
                                                     .child(
-                                                        div()
-                                                            .w(px(6.))
-                                                            .h(px(6.))
-                                                            .rounded_full()
-                                                            .bg(if is_bp || show_breakpoint_preview {
-                                                                cx.theme().danger
-                                                            } else {
-                                                                gpui_kit::Hsla::transparent_black()
-                                                            }),
+                                                        h_flex()
+                                                            .items_center()
+                                                            .when(is_bp || show_breakpoint_preview, |markers| markers.child(
+                                                                div().size(px(6.)).rounded_full().bg(cx.theme().danger)
+                                                            ))
+                                                            .when(is_execution, |markers| markers.child(
+                                                                gpui_kit::component::Icon::new(IconName::ArrowRight)
+                                                                    .with_size(px(13.))
+                                                                    .text_color(cx.theme().warning)
+                                                            )),
                                                     )
                                                     .on_click(cx.listener(move |this: &mut Self, _, _, cx| {
                                                         this.interrupt_speech();
@@ -10571,6 +10748,25 @@ mod tests {
     }
 
     #[test]
+    fn completion_detail_distinguishes_same_name_imports() {
+        for module in ["token", "tokenize"] {
+            let item = lsp_types::CompletionItem {
+                label: "DOUBLESLASH".into(),
+                detail: Some("Auto-import".into()),
+                label_details: Some(lsp_types::CompletionItemLabelDetails {
+                    detail: None,
+                    description: Some(module.into()),
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                completion_item_detail(&item),
+                Some(format!("Auto-import · {module}"))
+            );
+        }
+    }
+
+    #[test]
     fn completion_detail_prefers_compact_typed_signatures() {
         let item = lsp_types::CompletionItem {
             label: "_config_traces_dir".into(),
@@ -10781,7 +10977,69 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn visible_lsp_completions_prefetch_detail_and_fence_stale_replies(
+    fn accepting_a_resolved_completion_reuses_the_focused_reply(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use ahead_rpc::proxy::{ProxyRequest, ProxyResponse, ProxyRpc};
+        cx.update(gpui_kit::component::init);
+        let directory = tempfile::tempdir().expect("workspace");
+        let path = directory.path().join("main.py");
+        std::fs::write(&path, "dou").expect("source");
+        let proxy = crate::proxy_client::ProxyClient::new_for_test(
+            directory.path().to_owned(),
+        );
+        let rpc = proxy.rpc_for_test();
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            CodePanel::new(path.to_str().expect("path"), window, cx)
+        });
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| {
+            panel.proxy = Some(proxy);
+            panel
+                .editor
+                .update(cx, |editor, cx| editor.set_selected_range(3..3, cx));
+            panel.set_completion_items(
+                vec![LspCompletion {
+                    plugin_id: PluginId(1),
+                    item: lsp_types::CompletionItem {
+                        label: "double".into(),
+                        ..Default::default()
+                    },
+                }],
+                "Suggestions",
+                cx,
+            );
+        });
+        let ProxyRpc::Request(
+            id,
+            ProxyRequest::CompletionResolve {
+                mut completion_item,
+                ..
+            },
+        ) = rpc.rx().try_recv().expect("focused resolve")
+        else {
+            panic!("expected resolve");
+        };
+        completion_item.detail = Some("function".into());
+        rpc.handle_response(
+            id,
+            Ok(ProxyResponse::CompletionResolveResponse {
+                item: completion_item,
+            }),
+        );
+        cx.run_until_parked();
+        panel.update_in(cx, |panel, window, cx| {
+            panel.accept_completion(window, cx);
+            assert_eq!(panel.editor.read(cx).value().as_ref(), "double");
+        });
+        assert!(!rpc.rx().try_iter().any(|request| matches!(
+            request,
+            ProxyRpc::Request(_, ProxyRequest::CompletionResolve { .. })
+        )));
+    }
+
+    #[gpui_kit::test]
+    fn focused_lsp_completions_resolve_on_demand_and_fence_stale_replies(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use ahead_rpc::proxy::{ProxyRequest, ProxyResponse, ProxyRpc};
@@ -10819,7 +11077,7 @@ mod tests {
             ];
             panel.completion_context = Some(panel.current_completion_context(cx));
             panel.show_completions = true;
-            panel.request_visible_completion_details(cx);
+            panel.request_completion_detail(panel.selected_completion, cx);
         });
 
         let (first_request, first_item) = match rpc
@@ -10839,10 +11097,12 @@ mod tests {
             }
             _ => panic!("unexpected proxy request kind"),
         };
+        assert!(rpc.rx().try_recv().is_err(), "unfocused details stay lazy");
+        panel.update(cx, |panel, cx| panel.select_completion(1, cx));
         let (stale_request, mut stale_item) = match rpc
             .rx()
             .try_recv()
-            .expect("next visible completion is prefetched")
+            .expect("newly highlighted completion is resolved")
         {
             ProxyRpc::Request(
                 request_id,
@@ -10878,7 +11138,6 @@ mod tests {
             Some("def double(value: int) -> int".into())
         );
 
-        panel.update(cx, |panel, cx| panel.select_completion(1, cx));
         stale_item.detail = Some("def triple(value: int) -> int".into());
         panel.update(cx, |panel, cx| {
             panel.completions = vec![LspCompletion {
@@ -10888,7 +11147,7 @@ mod tests {
                     ..Default::default()
                 },
             }];
-            panel.completion_details_requested.clear();
+            panel.completion_details.clear();
             cx.notify();
         });
         rpc.handle_response(
@@ -13614,6 +13873,36 @@ mod tests {
     }
 
     #[test]
+    fn local_word_completion_prefers_matching_case_over_closer_prose() {
+        let source = Rope::from("def double():\n    # Double the input\n    dou");
+        let items = super::rank_completions_with_local_words(
+            &[],
+            "dou",
+            &source,
+            lsp_types::Position::new(2, 7),
+        );
+        assert_eq!(items[0].item.label, "double");
+    }
+
+    #[test]
+    fn local_word_completion_prioritizes_nearby_names_in_dense_files() {
+        let mut source = (0..100)
+            .map(|index| format!("Candidate{index:03} "))
+            .collect::<String>();
+        source.push_str("CandidateZzz Candidate");
+        let position = lsp_types::Position::new(0, source.len() as u32);
+        source.push_str(" CandidateYyy");
+        let items = super::rank_completions_with_local_words(
+            &[],
+            "Candidate",
+            &Rope::from(source),
+            position,
+        );
+        assert_eq!(items[0].item.label, "CandidateZzz");
+        assert_eq!(items[1].item.label, "CandidateYyy");
+    }
+
+    #[test]
     fn local_word_completion_search_stays_near_the_caret() {
         let mut lines = vec![String::new(); LOCAL_COMPLETION_SEARCH_ROWS * 2 + 3];
         lines[0] = "CandidateFar".into();
@@ -13732,6 +14021,10 @@ mod tests {
         cx.run_until_parked();
         panel.update(cx, |panel, _| {
             assert!(panel.pending_proxy_completion_request.is_none());
+            assert_eq!(
+                panel.completions[panel.selected_completion].item.label,
+                "Calculation"
+            );
             assert!(panel.completions.iter().any(|item| {
                 item.item.label == "CalcuServer" && item.plugin_id == PluginId(7)
             }));
@@ -13756,17 +14049,37 @@ mod tests {
     fn lsp_cursor_position_counts_utf16_in_only_the_current_rope_line() {
         let line = "🦀 interface Calculation";
         let text = super::Rope::from(format!("unrelated line\n{line}\r\n"));
-        let position = lsp_cursor_position(
-            &text,
-            gpui_kit::component::input::Position::new(
-                1,
-                line.chars().count() as u32,
+        let position =
+            lsp_cursor_position(&text, "unrelated line\n".len() + line.len());
+        assert_eq!(
+            super::rope_caret_byte_offset(&text, lsp_types::Position::new(1, 1)),
+            None
+        );
+        assert_eq!(
+            super::rope_caret_byte_offset(
+                &text,
+                lsp_types::Position::new(1, position.character + 1)
             ),
+            None
         );
         assert_eq!(
             position,
             lsp_types::Position::new(1, line.encode_utf16().count() as u32),
         );
+    }
+
+    #[test]
+    fn completion_trigger_prioritizes_typed_punctuation() {
+        for character in ['.', ':'] {
+            let context = super::typed_completion_context(Some(character), true)
+                .expect("trigger");
+            assert_eq!(
+                context.trigger_kind,
+                lsp_types::CompletionTriggerKind::TRIGGER_CHARACTER
+            );
+            assert_eq!(context.trigger_character, Some(character.to_string()));
+        }
+        assert!(super::typed_completion_context(Some('d'), false).is_none());
     }
 
     #[test]
@@ -15167,6 +15480,7 @@ mod tests {
                     path,
                     input,
                     position,
+                    context: None,
                 }) => Some((request_id, path, input, position)),
                 _ => None,
             })
@@ -15230,10 +15544,42 @@ mod tests {
             }) => Some((request_id, input, position)),
             _ => None,
         });
-        let (_request_id, input, position) = request
+        let (request_id, input, position) = request
             .expect("typing sends an uncached completion request immediately");
         assert_eq!(input, "cal");
         assert_eq!(position, Position::new(0, 3));
+        proxy.route_core(ahead_rpc::core::CoreNotification::CompletionResponse {
+            request_id,
+            input,
+            resp: Some(lsp_types::CompletionResponse::List(
+                lsp_types::CompletionList {
+                    is_incomplete: true,
+                    items: vec![lsp_types::CompletionItem {
+                        label: "calculate".into(),
+                        ..Default::default()
+                    }],
+                },
+            )),
+            plugin_id: PluginId(7),
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("c");
+        cx.run_until_parked();
+        let context = rpc
+            .rx()
+            .try_iter()
+            .find_map(|message| match message {
+                ProxyRpc::Notification(ProxyNotification::Completion {
+                    context,
+                    ..
+                }) => context,
+                _ => None,
+            })
+            .expect("retrigger incomplete list");
+        assert_eq!(
+            context.trigger_kind,
+            lsp_types::CompletionTriggerKind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS
+        );
     }
 
     #[gpui_kit::test]

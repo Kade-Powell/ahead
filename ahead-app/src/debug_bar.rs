@@ -4,7 +4,7 @@
 //! toggling lives in `CodePanel`'s gutter rail state; this bar surfaces the
 //! same breakpoint set with start/stop/step controls and stop reason.
 
-use ahead_rpc::dap_types::{DapId, DapSessionState, ThreadId};
+use ahead_rpc::dap_types::{DapSessionState, ThreadId};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -23,7 +23,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use gpui_kit_assets::IconName;
 
-use crate::proxy_client::ProxyClient;
+use crate::proxy_client::{DebugSelection, ProxyClient};
 
 type SpeechInterruptionHandler = Rc<dyn Fn()>;
 type DebugSourceNavigationHandler = Rc<dyn Fn(String, u32, &mut Window, &mut App)>;
@@ -32,14 +32,6 @@ type DebugFrameScopes = Vec<(
     Vec<ahead_rpc::dap_types::Variable>,
 )>;
 type DebugVariables = Vec<ahead_rpc::dap_types::Variable>;
-
-#[derive(PartialEq, Eq)]
-struct DebugSelectionKey {
-    dap_id: Option<DapId>,
-    state: DapSessionState,
-    thread_id: Option<ThreadId>,
-    thread_frame_ids: Vec<(ThreadId, Vec<usize>)>,
-}
 
 fn debug_config_label(config: &ahead_rpc::dap_types::RunDebugConfig) -> String {
     format!(
@@ -219,8 +211,10 @@ pub struct DebugBar {
     close_handler: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     new_terminal_handler: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     source_navigation_handler: Option<DebugSourceNavigationHandler>,
+    follow_handler: Option<DebugSourceNavigationHandler>,
+    follow_source: bool,
     speech_interruption_handler: Option<SpeechInterruptionHandler>,
-    debug_selection_key: Option<DebugSelectionKey>,
+    debug_selection: Option<DebugSelection>,
     selected_thread_id: Option<ThreadId>,
     selected_frame_id: Option<usize>,
     selected_frame_scopes: Option<DebugFrameScopes>,
@@ -238,7 +232,7 @@ impl DebugBar {
     pub fn new(
         proxy: Arc<ProxyClient>,
         workspace: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let receiver = proxy.subscribe_diagnostics();
@@ -252,13 +246,13 @@ impl DebugBar {
             SelectState::new(
                 configuration_labels.clone(),
                 selected_configuration.map(IndexPath::new),
-                _window,
+                window,
                 cx,
             )
         });
         cx.subscribe_in(
             &configuration_select,
-            _window,
+            window,
             |this: &mut Self,
              _select,
              event: &SelectEvent<Vec<String>>,
@@ -274,11 +268,11 @@ impl DebugBar {
             },
         )
         .detach();
-        let debug_updates = cx.spawn(async move |this, cx| {
+        let debug_updates = cx.spawn_in(window, async move |this, cx| {
             while receiver.recv().await.is_ok() {
                 if this
-                    .update(cx, |this, cx| {
-                        this.sync_debug_selection();
+                    .update_in(cx, |this, window, cx| {
+                        this.sync_debug_selection(window, cx);
                         cx.notify();
                     })
                     .is_err()
@@ -300,8 +294,10 @@ impl DebugBar {
             close_handler: None,
             new_terminal_handler: None,
             source_navigation_handler: None,
+            follow_handler: None,
+            follow_source: true,
             speech_interruption_handler: None,
-            debug_selection_key: None,
+            debug_selection: None,
             selected_thread_id: None,
             selected_frame_id: None,
             selected_frame_scopes: None,
@@ -359,26 +355,47 @@ impl DebugBar {
         }
     }
 
-    fn sync_debug_selection(&mut self) {
-        let debug = self.proxy.debug();
-        let mut thread_frame_ids = debug
-            .thread_frames
-            .iter()
-            .map(|(thread_id, frames)| {
-                (*thread_id, frames.iter().map(|frame| frame.id).collect())
-            })
-            .collect::<Vec<_>>();
-        thread_frame_ids.sort_by_key(|(thread_id, _)| *thread_id);
-        let key = DebugSelectionKey {
-            dap_id: debug.dap_id,
-            state: debug.state.clone(),
-            thread_id: debug.thread_id,
-            thread_frame_ids,
-        };
-        if self.debug_selection_key.as_ref() == Some(&key) {
+    pub fn set_follow_handler(
+        &mut self,
+        handler: impl Fn(String, u32, &mut Window, &mut App) + 'static,
+    ) {
+        self.follow_handler = Some(Rc::new(handler));
+    }
+
+    fn follow_execution(
+        &self,
+        debug: &DebugSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.follow_source
+            && debug.state == DapSessionState::Stopped
+            && let Some(handler) = &self.follow_handler
+            && let Some(frame) = debug.frame.as_ref()
+            && let Some(path) = frame
+                .source
+                .as_ref()
+                .and_then(|source| source.path.as_ref())
+            && let Ok(line) = u32::try_from(frame.line)
+            && line > 0
+        {
+            handler(path.to_string_lossy().into_owned(), line, window, cx);
+        }
+    }
+
+    fn sync_debug_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let debug = self.proxy.debug_selection();
+        if self.debug_selection.as_ref() == Some(&debug) {
             return;
         }
-        self.debug_selection_key = Some(key);
+        if !debug.preserve_focus
+            && self.debug_selection.as_ref().is_none_or(|old| {
+                old.dap_id != debug.dap_id
+                    || old.stop_sequence != debug.stop_sequence
+            })
+        {
+            self.follow_execution(&debug, window, cx);
+        }
         self.scope_request_generation =
             self.scope_request_generation.wrapping_add(1);
         self.selected_frame_scopes = None;
@@ -392,8 +409,9 @@ impl DebugBar {
             .then_some(debug.thread_id)
             .flatten();
         self.selected_frame_id = (debug.state == DapSessionState::Stopped)
-            .then(|| debug.frames.first().map(|frame| frame.id))
+            .then(|| debug.frame.as_ref().map(|frame| frame.id))
             .flatten();
+        self.debug_selection = Some(debug);
     }
 
     fn select_frame(
@@ -1029,6 +1047,24 @@ impl Render for DebugBar {
                                             .text_size(px(12.))
                                             .text_color(text)
                                             .child("Call Stack"),
+                                    )
+                                    .child(
+                                        Button::new("debug-follow-source")
+                                            .ghost()
+                                            .icon(if self.follow_source { IconName::CircleCheck } else { IconName::Circle })
+                                            .label("Follow source")
+                                            .tooltip(if self.follow_source {
+                                                "Stop following execution and keep the current editor open"
+                                            } else {
+                                                "Reveal the current line when execution pauses"
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.follow_source = !this.follow_source;
+                                                if this.follow_source {
+                                                    this.follow_execution(&this.proxy.debug_selection(), window, cx);
+                                                }
+                                                cx.notify();
+                                            })),
                                     ),
                             )
                             .when(thread_ids.len() > 1, |panel| {
@@ -1456,7 +1492,14 @@ mod tests {
                 cx,
             )
         });
-        bar.update(cx, |bar, cx| bar.handle_shortcut("f5", false, cx));
+        let followed = Rc::new(std::cell::RefCell::new(Vec::new()));
+        bar.update(cx, |bar, cx| {
+            let followed = followed.clone();
+            bar.set_follow_handler(move |path, line, _, _| {
+                followed.borrow_mut().push((path, line))
+            });
+            bar.handle_shortcut("f5", false, cx)
+        });
         let ProxyRpc::Notification(ProxyNotification::DapStart { config, .. }) =
             messages.try_recv().expect("debug start")
         else {
@@ -1511,6 +1554,8 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
 
+        assert_eq!(*followed.borrow(), [(source_path_string.clone(), 3)]);
+        assert_eq!(proxy.debug_gutter(&source_path).1, Some(3));
         let toolbar = cx.debug_bounds("debug-toolbar").expect("debug toolbar");
         let first = cx.debug_bounds("debug-frame-101").expect("first frame");
         assert!(
@@ -1669,5 +1714,36 @@ mod tests {
             );
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let stop = |line, preserve| CoreNotification::DapStopped {
+            dap_id: config.dap_id,
+            stopped: serde_json::from_value(serde_json::json!({
+                "reason": "step", "threadId": 51, "preserveFocusHint": preserve
+            }))
+            .expect("step"),
+            stack_frames: HashMap::from([(
+                thread_id,
+                vec![frame(101, "main", line)],
+            )]),
+            variables: Vec::new(),
+        };
+        for line in [4, 5] {
+            proxy.route_core(stop(line, false));
+            cx.run_until_parked();
+        }
+        proxy.route_core(stop(6, true));
+        cx.run_until_parked();
+        bar.update(cx, |bar, _| bar.follow_source = false);
+        proxy.route_core(stop(7, false));
+        cx.run_until_parked();
+        assert_eq!(
+            followed
+                .borrow()
+                .iter()
+                .map(|(_, line)| *line)
+                .collect::<Vec<_>>(),
+            [3, 4, 5]
+        );
+        assert_eq!(proxy.debug_gutter(&source_path).1, Some(7));
     }
 }

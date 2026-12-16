@@ -320,8 +320,20 @@ fn harness_metadata(backend: Option<&str>) -> (HarnessKind, Option<String>) {
     (HarnessKind::ExternalAcp, adapter_id)
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct DebugSelection {
+    pub stop_sequence: u64,
+    pub dap_id: Option<DapId>,
+    pub state: DapSessionState,
+    pub thread_id: Option<ThreadId>,
+    pub frame: Option<StackFrame>,
+    pub preserve_focus: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DebugState {
+    pub stop_sequence: u64,
+    pub preserve_focus: bool,
     pub dap_id: Option<DapId>,
     pub thread_id: Option<ThreadId>,
     pub connection_closed: bool,
@@ -1478,6 +1490,20 @@ impl ProxyClient {
         self.debug.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    // Diagnostics and debugger updates share a wake-up channel. Avoid copying
+    // all threads, scopes and variables for unrelated language-server events.
+    pub(crate) fn debug_selection(&self) -> DebugSelection {
+        let debug = self.debug.lock().unwrap_or_else(|error| error.into_inner());
+        DebugSelection {
+            stop_sequence: debug.stop_sequence,
+            dap_id: debug.dap_id,
+            state: debug.state.clone(),
+            thread_id: debug.thread_id,
+            frame: debug.frames.first().cloned(),
+            preserve_focus: debug.preserve_focus,
+        }
+    }
+
     pub fn dap_scopes(
         &self,
         dap_id: DapId,
@@ -1986,6 +2012,8 @@ impl ProxyClient {
                     return;
                 }
                 dbg.state = DapSessionState::Stopped;
+                dbg.stop_sequence = dbg.stop_sequence.wrapping_add(1);
+                dbg.preserve_focus = stopped.preserve_focus_hint.unwrap_or(false);
                 dbg.error = None;
                 dbg.thread_id = stopped.thread_id.or_else(|| {
                     stopped
@@ -4264,6 +4292,7 @@ impl ProxyClient {
         path: PathBuf,
         position: Position,
         input: String,
+        context: Option<lsp_types::CompletionContext>,
     ) -> (usize, async_channel::Receiver<Option<LspCompletionBatch>>) {
         let (tx, rx) = async_channel::unbounded();
         let id = self.next_id();
@@ -4271,7 +4300,8 @@ impl ProxyClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, tx);
-        self.proxy_rpc.completion(id, path, input, position);
+        self.proxy_rpc
+            .completion(id, path, input, position, context);
         (id, rx)
     }
 
@@ -5123,12 +5153,24 @@ impl ProxyClient {
     }
 
     pub fn breakpoints_for(&self, path: &Path) -> HashSet<u32> {
+        self.debug_gutter(path).0
+    }
+
+    pub(crate) fn debug_gutter(&self, path: &Path) -> (HashSet<u32>, Option<u32>) {
         let path = self.breakpoint_path(path);
-        self.debug()
-            .breakpoints
-            .get(&path)
-            .cloned()
-            .unwrap_or_default()
+        let debug = self.debug.lock().unwrap_or_else(|error| error.into_inner());
+        let breakpoints = debug.breakpoints.get(&path).cloned().unwrap_or_default();
+        let execution = debug.frames.first().and_then(|frame| {
+            let source = frame.source.as_ref()?.path.as_ref()?;
+            if debug.state != DapSessionState::Stopped
+                || frame.line == 0
+                || self.breakpoint_path(source) != path
+            {
+                return None;
+            }
+            u32::try_from(frame.line).ok()
+        });
+        (breakpoints, execution)
     }
 
     pub fn toggle_breakpoint(&self, path: &Path, line: u32) {

@@ -341,6 +341,8 @@ pub enum ProxyNotification {
         path: PathBuf,
         input: String,
         position: Position,
+        #[serde(default)]
+        context: Option<lsp_types::CompletionContext>,
     },
     SignatureHelp {
         request_id: usize,
@@ -902,8 +904,10 @@ impl ProxyRpcHandler {
         path: PathBuf,
         input: String,
         position: Position,
+        context: Option<lsp_types::CompletionContext>,
     ) {
         self.notification(ProxyNotification::Completion {
+            context,
             request_id,
             path,
             input,

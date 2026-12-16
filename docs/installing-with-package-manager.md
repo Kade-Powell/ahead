@@ -5,7 +5,7 @@ AHEAD builds from a public Git tag. Specifying the package name selects the
 editor and its Git credential helper from the workspace.
 
 ```sh
-cargo install --locked --git https://github.com/Kade-Powell/ahead.git --tag ahead-v0.0.1 ahead
+cargo install --locked --git https://github.com/Kade-Powell/ahead.git --tag ahead-v0.0.2 ahead
 ```
 
 Cargo installs both executables in its bin directory, usually
@@ -20,7 +20,7 @@ checksum-verified sandboxed V8 dependencies from the same tag and install the
 host into the same Cargo bin directory.
 
 ```bash
-git clone --depth 1 --branch ahead-v0.0.1 https://github.com/Kade-Powell/ahead.git ahead-preview
+git clone --depth 1 --branch ahead-v0.0.2 https://github.com/Kade-Powell/ahead.git ahead-preview
 cd ahead-preview
 source scripts/ensure-code-mode-v8.sh && cargo install --locked --path ahead-code-mode-host
 ```

@@ -4701,6 +4701,7 @@ rmdir "$3/../busy"
                             &file,
                             "<di".into(),
                             lsp_types::Position::new(0, 3),
+                            None,
                         );
                         loop {
                             let notification = match core.rx().recv_timeout(
@@ -4857,7 +4858,13 @@ rmdir "$3/../busy"
         let mut catalog = PluginCatalog::new(None, rpc.clone());
         discard_initial_extension_issues(&core);
         let path = std::env::temp_dir().join("ahead-completion-test.ts");
-        rpc.completion(3, &path, String::new(), lsp_types::Position::default());
+        rpc.completion(
+            3,
+            &path,
+            String::new(),
+            lsp_types::Position::default(),
+            None,
+        );
         rpc.shutdown();
         rpc.mainloop(&mut catalog);
         let CoreRpc::Notification(notification) =

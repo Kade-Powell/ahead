@@ -30,7 +30,7 @@ uuid = { version = "1.7", features = ["v4"] }
 crossbeam-channel = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true }
-ropey = { workspace = true }
+ropey = { workspace = true, features = ["metric_utf16"] }
 lsp-types = { workspace = true }
 serde = { workspace = true }
 shlex = { workspace = true }

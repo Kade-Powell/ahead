@@ -695,9 +695,10 @@ impl ProxyHandler for Dispatcher {
                 path,
                 input,
                 position,
+                context,
             } => {
                 self.catalog_rpc
-                    .completion(request_id, &path, input, position);
+                    .completion(request_id, &path, input, position, context);
             }
             CancelCompletion { request_id } => {
                 self.catalog_rpc.cancel_completion(request_id);

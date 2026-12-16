@@ -239,7 +239,40 @@ impl ResponseSender {
     }
 }
 
+// Only the selected provider knows whether this character is a trigger.
+fn normalize_completion_trigger(params: &mut Params, advertised: &[String]) {
+    let Params::Map(map) = params else { return };
+    if let Some(context) = map.get_mut("context")
+        && let Some(character) =
+            context.get("triggerCharacter").and_then(Value::as_str)
+        && !advertised.iter().any(|trigger| trigger == character)
+    {
+        *context = serde_json::json!({"triggerKind": lsp_types::CompletionTriggerKind::INVOKED});
+    }
+}
+
+#[test]
+fn completion_trigger_respects_selected_provider() {
+    let mut params = Params::Map(
+        serde_json::json!({"context":{"triggerKind":2,"triggerCharacter":"."}})
+            .as_object()
+            .expect("params")
+            .clone(),
+    );
+    normalize_completion_trigger(&mut params, &[".".into()]);
+    let context = |params: &Params| match params {
+        Params::Map(map) => map["context"].clone(),
+        _ => panic!("completion params"),
+    };
+    assert_eq!(context(&params)["triggerKind"], 2);
+    normalize_completion_trigger(&mut params, &[]);
+    assert_eq!(context(&params), serde_json::json!({"triggerKind":1}));
+}
+
 pub trait PluginServerHandler {
+    fn completion_triggers(&self) -> &[String] {
+        &[]
+    }
     fn document_supported(
         &mut self,
         language_id: Option<&str>,
@@ -837,6 +870,13 @@ impl PluginServerRpcHandler {
                     let supported = handler
                         .document_supported(language_id.as_deref(), path.as_deref());
                     if supported && handler.request_supported(&method, &params) {
+                        let mut params = params;
+                        if method == Completion::METHOD {
+                            normalize_completion_trigger(
+                                &mut params,
+                                handler.completion_triggers(),
+                            );
+                        }
                         self.send_server_request(id, &method, params, rh);
                     } else if supported
                         && method == PrepareRenameRequest::METHOD
