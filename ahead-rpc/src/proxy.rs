@@ -572,7 +572,8 @@ pub enum ProxyResponse {
     },
     WorkspaceFilesResponse {
         generation: u64,
-        files: Vec<PathBuf>,
+        /// Sorted by Path order for binary searches in Quick Open.
+        files: Arc<Vec<PathBuf>>,
     },
     DapVariableResponse {
         varialbes: Vec<dap_types::Variable>,
@@ -616,7 +617,7 @@ pub struct WorkspaceFilesRequest {
 }
 
 impl WorkspaceFilesRequest {
-    pub fn wait(self) -> Result<(u64, Vec<PathBuf>), RpcError> {
+    pub fn wait(self) -> Result<(u64, Arc<Vec<PathBuf>>), RpcError> {
         let result = match self.receiver.recv_timeout(Duration::from_secs(30)) {
             Ok(result) => result?,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {

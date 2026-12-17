@@ -1,7 +1,6 @@
 //! Keyboard-driven file finder, following Zed's `crates/file_finder` boundary.
 
 use std::{
-    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc,
@@ -11,7 +10,7 @@ use std::{
 };
 
 use crate::proxy_client::ProxyClient;
-use ahead_core::search::{RankedPathMatch, rank_file_paths};
+use ahead_core::search::{RankedPathMatch, rank_file_paths, recent_path_matches};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -208,7 +207,7 @@ impl QuickOpen {
                     Ok((generation, paths))
                         if generation >= proxy.workspace_file_generation() =>
                     {
-                        picker.paths = Some((generation, Arc::new(paths)));
+                        picker.paths = Some((generation, paths));
                         picker.rank_query(cx);
                     }
                     Ok(_) => picker.load_paths(cx),
@@ -293,7 +292,7 @@ impl QuickOpen {
                 .background_spawn(async move {
                     let mut results = rank_file_paths(
                         &workspace,
-                        paths.iter().cloned(),
+                        paths.iter(),
                         &query,
                         relative_to.as_deref(),
                         RESULT_LIMIT,
@@ -391,59 +390,6 @@ fn merge_recent_paths(recent: &mut Vec<PathBuf>, restored: Vec<PathBuf>) {
             recent.push(path);
         }
     }
-}
-
-fn recent_path_matches(
-    workspace: &std::path::Path,
-    paths: &[PathBuf],
-    recent_files: &[PathBuf],
-    active_file: Option<&std::path::Path>,
-    max_results: usize,
-) -> Vec<RankedPathMatch> {
-    let mut recent_order = HashMap::with_capacity(
-        recent_files.len() + usize::from(active_file.is_some()),
-    );
-    let mut next_order = 0;
-    if let Some(active_file) = active_file {
-        recent_order.insert(active_file.to_path_buf(), next_order);
-        next_order += 1;
-    }
-    for path in recent_files {
-        recent_order.entry(path.clone()).or_insert_with(|| {
-            let order = next_order;
-            next_order += 1;
-            order
-        });
-    }
-
-    let mut matches = paths
-        .iter()
-        .filter_map(|path| {
-            let order = *recent_order.get(path)?;
-            let relative = path.strip_prefix(workspace).ok()?;
-            let relative_path = relative
-                .components()
-                .map(|component| component.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            Some((
-                order,
-                RankedPathMatch {
-                    path: path.clone(),
-                    relative_path,
-                    score: 0.0,
-                    positions: Vec::new(),
-                    distance_to_relative_directory: 0,
-                },
-            ))
-        })
-        .collect::<Vec<_>>();
-    matches.sort_unstable_by_key(|(order, _)| *order);
-    matches
-        .into_iter()
-        .take(max_results)
-        .map(|(_, matched)| matched)
-        .collect()
 }
 
 fn promote_active_file(
@@ -720,8 +666,8 @@ mod tests {
             workspace,
             &[
                 active.clone(),
-                recent.clone(),
                 workspace.join("src/not-open.rs"),
+                recent.clone(),
             ],
             std::slice::from_ref(&recent),
             Some(&active),

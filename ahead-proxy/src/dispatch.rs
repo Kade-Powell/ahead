@@ -2043,7 +2043,7 @@ impl ProxyHandler for Dispatcher {
                                 Some((generation, files)) => {
                                     Ok(ProxyResponse::WorkspaceFilesResponse {
                                         generation,
-                                        files: files.as_ref().clone(),
+                                        files,
                                     })
                                 }
                                 None => Err(RpcError {
@@ -6376,17 +6376,68 @@ fn git_file_state(
         }
         return Ok(state);
     }
-    let mut blame_options = git2::BlameOptions::new();
-    if let Some(head) = &head {
-        blame_options.newest_commit(head.id());
+    if content.is_empty() {
+        return Ok(state);
     }
-    // ponytail: compute whole-file blame per coalesced revision; cache the HEAD
-    // baseline if large-file/many-tab profiling shows this worker is costly.
-    let committed = repo.blame_file(relative, Some(&mut blame_options))?;
-    let live = committed.blame_buffer(content.as_bytes())?;
+    // A missing Git executable or unavailable history should not hide edits.
+    match live_buffer_blame(&repo, &workdir, relative, content) {
+        Ok(blame) => state.blame = blame,
+        Err(error) => tracing::warn!("Git attribution unavailable: {error:#}"),
+    }
+    Ok(state)
+}
+
+fn live_buffer_blame(
+    repo: &Repository,
+    workdir: &Path,
+    relative: &Path,
+    content: &str,
+) -> Result<Vec<BlameHunk>> {
+    let mut blame = Vec::new();
+    // libgit2 compares rename candidates across the whole history for each
+    // open buffer. Git's incremental format emits only hunk headers and metadata.
+    let mut child = std::process::Command::new("git")
+        .current_dir(workdir)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "blame",
+            "--no-textconv",
+            "--incremental",
+            "--contents",
+            "-",
+            "--",
+        ])
+        .arg(relative)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("starting git blame")?;
+    let mut stdin = child.stdin.take().context("opening git blame input")?;
+    let output = thread::scope(|scope| -> Result<_> {
+        let writer = scope.spawn(move || stdin.write_all(content.as_bytes()));
+        let output = child.wait_with_output()?;
+        let written = writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("git blame input worker failed"))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git blame failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        written?;
+        Ok(output)
+    })?;
     let mut commits = HashMap::new();
-    for hunk in live.iter() {
-        let id = hunk.final_commit_id();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(hash) = fields.next().filter(|hash| hash.len() == 40) else {
+            continue;
+        };
+        let id = git2::Oid::from_str(hash)?;
+        let start = fields.nth(1).context("missing blame start line")?.parse()?;
+        let len = fields.next().context("missing blame length")?.parse()?;
         let commit = if id.is_zero() {
             None
         } else {
@@ -6407,13 +6458,10 @@ fn git_file_state(
             }
             commits.get(&id).cloned()
         };
-        state.blame.push(BlameHunk {
-            start: hunk.final_start_line(),
-            len: hunk.lines_in_hunk(),
-            commit,
-        });
+        blame.push(BlameHunk { start, len, commit });
     }
-    Ok(state)
+    blame.sort_by_key(|hunk| hunk.start);
+    Ok(blame)
 }
 
 fn git_diff_new(workspace_path: &Path) -> Option<DiffInfo> {
@@ -9760,6 +9808,41 @@ mod tests {
             vec![(array_path, 9)]
         );
         assert_eq!(prediction_definition_locations(link), vec![(link_path, 9)]);
+    }
+
+    #[test]
+    fn workspace_files_share_the_sorted_index_through_the_local_proxy() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        for name in ["z.rs", "a.rs"] {
+            fs::write(workspace.path().join(name), "").expect("create file");
+        }
+        let index = Arc::new(WorkspaceFileIndex::new(workspace.path().to_owned()));
+        let (generation, files) = index.snapshot_with_generation();
+        let rpc = ProxyRpcHandler::new();
+        let mut dispatcher = Dispatcher::new(CoreRpcHandler::new(), rpc.clone());
+        dispatcher.file_index = Some(index);
+        let response = rpc.workspace_files(42);
+        let ProxyRpc::Request(id, request) =
+            rpc.rx().try_recv().expect("workspace request")
+        else {
+            panic!("expected workspace request");
+        };
+        dispatcher.handle_request(id, request);
+        let (received_generation, received) =
+            response.wait().expect("workspace response");
+        assert_eq!(received_generation, generation);
+        assert!(Arc::ptr_eq(&files, &received));
+        assert_eq!(received.len(), 2);
+        assert!(received.is_sorted());
+        let wire = serde_json::to_value(ProxyResponse::WorkspaceFilesResponse {
+            generation,
+            files,
+        })
+        .expect("serialize");
+        assert_eq!(
+            wire["params"]["files"],
+            serde_json::json!(received.as_slice())
+        );
     }
 
     #[test]

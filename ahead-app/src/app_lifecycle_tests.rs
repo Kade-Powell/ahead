@@ -1347,7 +1347,9 @@ fn open_shell<'a>(
                 cx,
             )
         });
-        let problems = cx.new(|cx| ProblemsPanel::new(code.clone(), cx));
+        let problems = cx.new(|cx| {
+            ProblemsPanel::new(proxy.clone(), explorer.read(cx).mailbox_id, cx)
+        });
         let help = cx.new(crate::help_panel::HelpPanel::new);
         let agent_workspace = cx.new(|cx| {
             AgentWorkspacePanel::new(session.clone(), threads.clone(), cx)
@@ -2130,6 +2132,8 @@ fn add_terminal(
     workspace: &Path,
     cx: &mut VisualTestContext,
 ) -> Entity<crate::terminal_panel::TerminalPanel> {
+    // The PTY reader delivers output from an OS thread.
+    cx.background_executor.allow_parking();
     let terminal = cx.new(|cx| {
         crate::terminal_panel::TerminalPanel::new_with_shell(
             17,
@@ -2253,6 +2257,7 @@ fn terminal_close_to_right_shuts_down_only_the_tabs_to_the_right(
 fn terminal_tab_close_actions_close_the_requested_tabs(cx: &mut TestAppContext) {
     use crate::terminal_panel::TerminalTabAction;
 
+    cx.background_executor.allow_parking();
     let workspace = tempfile::tempdir().unwrap();
     let (shell, cx, _) = open_shell(workspace.path(), &["main.py"], cx);
     let terminals = [17, 18, 19, 20]
@@ -2608,8 +2613,6 @@ async fn just_tasks_open_fresh_named_terminals(cx: &mut TestAppContext) {
             cx.background_executor
                 .timer(std::time::Duration::from_millis(10))
                 .await;
-            // The GPUI clock cannot advance native PTY child processes.
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(
             output.contains("AHEAD_TASK_OUTPUT"),

@@ -280,6 +280,7 @@ pub trait HarnessStore: Send + Sync {
             .collect::<Vec<_>>();
         let start = messages.len().saturating_sub(limit);
         Ok(ConversationMessagePage {
+            activity: Default::default(),
             has_older: start > 0,
             messages: messages.into_iter().skip(start).collect(),
         })

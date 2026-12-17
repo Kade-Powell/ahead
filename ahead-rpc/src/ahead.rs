@@ -1337,9 +1337,20 @@ pub struct ConversationMessageCursor {
     pub message_id: Id,
 }
 
+/// Public progress attached to one reply. An explicit empty plan clears a prior plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTurnActivity {
+    pub plan: Option<Vec<AgentPlanEntry>>,
+    #[serde(default)]
+    pub tool_calls: Vec<AgentToolCall>,
+}
+
 /// One bounded, chronological window of durable conversation history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationMessagePage {
+    /// Local progress keyed by the turn that produced the reply.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub activity: HashMap<Id, AgentTurnActivity>,
     pub messages: Vec<ConversationMessage>,
     pub has_older: bool,
 }

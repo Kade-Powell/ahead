@@ -216,6 +216,10 @@ try {
   lastHistory = await rpc("conversation_messages_page", { session_id, before: null, limit: 10 });
   assert(lastHistory.messages.some((message) => message.turn_id === cancelledTurn && message.role === "agent" && message.status === "cancelled"), "cancelled turn was not restored from Turso");
 
+  const firstActivity = lastHistory.activity?.[agent.turn_id];
+  assert(firstActivity?.tool_calls?.length > 0, "the completed reply lost its tool activity after restart");
+  assert(!Object.hasOwn(lastHistory.activity, cancelledTurn), "the current turn should still use the live runtime snapshot");
+
   holdSnapshots = false;
   const { turn_id: retriedTurn } = await rpc("agent_turn_retry", { session_id, turn_id: cancelledTurn });
   assert.notEqual(retriedTurn, cancelledTurn);
@@ -225,6 +229,11 @@ try {
   }, "retried Code Mode turn");
   assert.equal(lastHistory.messages.find((message) => message.turn_id === retriedTurn && message.role === "agent").status, "complete");
   assert.equal(requests.length, 5, "retry should run one cell and one model continuation");
+  const resumedInput = requests[3].input;
+  if (resumedInput.some((item) => item.type === "custom_tool_call" && item.call_id === "code-cell-3")) {
+    const interrupted = resumedInput.filter((item) => item.type === "custom_tool_call_output" && item.call_id === "code-cell-3");
+    assert.equal(interrupted.length, 1, "the interrupted cell needs exactly one result on resume");
+  }
   assert.equal(snapshotRequests, 24);
   assert.equal(snapshotReplies.length, 16, "the cancelled snapshots must not receive late replies");
   await Promise.all(snapshotReplies);

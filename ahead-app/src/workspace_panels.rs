@@ -3051,7 +3051,6 @@ impl SearchPanel {
                             if snapshot_generation
                                 >= proxy.workspace_file_generation() =>
                         {
-                            let files = Arc::new(files);
                             if this
                                 .update(cx, |panel, _| {
                                     panel.cached_paths = Some((
@@ -4079,21 +4078,76 @@ impl Render for SearchPanel {
 
 pub struct ProblemsPanel {
     pub focus: FocusHandle,
-    pub code: Entity<CodePanel>,
+    proxy: Arc<ProxyClient>,
+    mailbox_id: usize,
+    revision: u64,
+    files: Rc<Vec<crate::proxy_client::ProblemFile>>,
+    scroll: ListState,
+    _updates: Task<()>,
     close_handler: Option<Rc<dyn Fn(PanelId, &mut Window, &mut App)>>,
     panel_id: PanelId,
     tab_group: Option<WeakEntity<TabGroup>>,
 }
 
 impl ProblemsPanel {
-    pub fn new(code: Entity<CodePanel>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&code, |_, _, cx| cx.notify()).detach();
+    pub fn new(
+        proxy: Arc<ProxyClient>,
+        mailbox_id: usize,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let updates = proxy.subscribe_diagnostics();
+        let task = cx.spawn(async move |this, cx| {
+            while updates.recv().await.is_ok() {
+                if this
+                    .update(cx, |panel, cx| {
+                        if panel.revision != panel.proxy.diagnostic_revision() {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         Self {
             focus: cx.focus_handle(),
-            code,
+            proxy,
+            mailbox_id,
+            revision: 0,
+            files: Rc::default(),
+            scroll: ListState::new(0, ListAlignment::Top, px(100.))
+                .with_uniform_item_height(px(28.)),
+            _updates: task,
             close_handler: None,
             panel_id: PanelId::from(cx.entity_id()),
             tab_group: None,
+        }
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.proxy.diagnostic_count()
+    }
+
+    fn refresh(&mut self) {
+        let Some((revision, files, count)) =
+            self.proxy.problem_files_since(self.revision)
+        else {
+            return;
+        };
+        self.revision = revision;
+        self.files = Rc::new(files);
+        let old_count = self.scroll.item_count();
+        if old_count == 0 || count == 0 {
+            self.scroll.reset_with_uniform_height(count, px(28.));
+        } else {
+            if old_count != count {
+                self.scroll.splice(
+                    count.min(old_count)..old_count,
+                    count.saturating_sub(old_count),
+                );
+            }
+            self.scroll.remeasure();
         }
     }
 
@@ -4157,52 +4211,69 @@ impl Render for ProblemsPanel {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // Hidden panels do no indexing or measurement during a diagnostic burst.
+        self.refresh();
         let text = cx.theme().sidebar_foreground;
         let muted = cx.theme().muted_foreground;
-        let (code_focus, proxy, active_file, active_diagnostics) =
-            self.code.read_with(cx, |code, _| {
-                (
-                    code.focus.clone(),
-                    code.proxy.clone(),
-                    code.file_path.clone(),
-                    code.diagnostics.clone(),
-                )
-            });
-        let mut problems = proxy
-            .map(|proxy| {
-                proxy
-                    .all_diagnostics()
-                    .into_iter()
-                    .flat_map(|(path, diagnostics)| {
-                        let path = path.to_string_lossy().to_string();
-                        diagnostics.into_iter().map(move |diagnostic| {
-                            (
-                                path.clone(),
-                                diagnostic.range.start.line + 1,
-                                diagnostic.message,
-                                matches!(
-                                    diagnostic.severity,
-                                    Some(lsp_types::DiagnosticSeverity::ERROR)
-                                ),
-                            )
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        if problems.is_empty() {
-            problems = active_diagnostics
-                .into_iter()
-                .map(|diagnostic| {
-                    (
-                        active_file.clone(),
-                        diagnostic.line,
-                        diagnostic.message,
-                        diagnostic.is_error,
-                    )
+        let files = self.files.clone();
+        let mailbox_id = self.mailbox_id;
+        let list = gpui_kit::list(self.scroll.clone(), move |index, _, _| {
+            let end = files.partition_point(|file| file.first_row <= index);
+            let Some(file) = files.get(..end).and_then(|slice| slice.last()) else {
+                return div().into_any_element();
+            };
+            let Some(diagnostic) = file.items.get(index - file.first_row) else {
+                return div().into_any_element();
+            };
+            let path = file.path.to_string_lossy().into_owned();
+            let range = diagnostic.range;
+            let location = crate::ross::OpenLocation {
+                line: range.start.line as usize,
+                column: crate::ross::OpenColumn::Utf16(
+                    range.start.character as usize,
+                ),
+                end_line: range.end.line as usize,
+                end_column: crate::ross::OpenColumn::Utf16(
+                    range.end.character as usize,
+                ),
+            };
+            let label = path.clone();
+            h_flex()
+                .id(("problem", index))
+                .w_full()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .cursor(CursorStyle::PointingHand)
+                .on_click(move |_, _, _| {
+                    crate::ross::request_open_at(mailbox_id, &path, location)
                 })
-                .collect();
-        }
+                .child(
+                    if diagnostic.severity
+                        == Some(lsp_types::DiagnosticSeverity::ERROR)
+                    {
+                        IconName::CircleX
+                    } else {
+                        IconName::TriangleAlert
+                    },
+                )
+                .child(
+                    div()
+                        .w(px(34.))
+                        .text_color(muted)
+                        .child((location.line + 1).to_string()),
+                )
+                .child(div().w(px(150.)).truncate().text_color(muted).child(label))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(text)
+                        .child(diagnostic.message.clone()),
+                )
+                .into_any_element()
+        })
+        .size_full();
         v_flex()
             .size_full()
             .gap_1()
@@ -4214,9 +4285,10 @@ impl Render for ProblemsPanel {
                     .gap_1()
                     .child(IconName::ShieldAlert)
                     .child(
-                        div()
-                            .text_color(text)
-                            .child(format!("Problems ({})", problems.len())),
+                        div().text_color(text).child(format!(
+                            "Problems ({})",
+                            self.scroll.item_count()
+                        )),
                     ),
             )
             .child(
@@ -4225,41 +4297,20 @@ impl Render for ProblemsPanel {
                     .text_color(muted)
                     .child("Project diagnostics and active-file issues"),
             )
-            .child(v_flex().flex_1().min_h_0().overflow_y_scrollbar().children(
-                problems.into_iter().enumerate().map(
-                    |(index, (path, line, message, is_error))| {
-                        let problem_focus = code_focus.clone();
-                        h_flex()
-                            .id(("problem", index))
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .cursor(CursorStyle::PointingHand)
-                            .on_click(cx.listener(
-                                move |this: &mut Self, _, window, cx| {
-                                    this.code.update(cx, |code, cx| {
-                                        code.active_line = line;
-                                        cx.notify();
-                                    });
-                                    window.focus(&problem_focus, cx);
-                                },
-                            ))
-                            .child(if is_error {
-                                IconName::CircleX
-                            } else {
-                                IconName::TriangleAlert
-                            })
-                            .child(
-                                div()
-                                    .w(px(34.))
-                                    .text_color(muted)
-                                    .child(format!("{}", line)),
-                            )
-                            .child(div().w(px(150.)).text_color(muted).child(path))
-                            .child(div().flex_1().text_color(text).child(message))
-                    },
-                ),
-            ))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list)
+                    .child(
+                        gpui_kit::component::scroll::Scrollbar::vertical(
+                            &self.scroll,
+                        )
+                        .viewport_from_layout(),
+                    ),
+            )
     }
 }
 
@@ -4888,6 +4939,82 @@ mod tests {
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Entity, Focusable, Render, TestAppContext, Window, div, px};
     use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc};
+
+    #[gpui_kit::test]
+    fn problems_virtualize_rows_and_open_the_reported_utf16_range(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ross::{OpenColumn, OpenLocation};
+        use ahead_rpc::core::CoreNotification;
+        use lsp_types::{Diagnostic, Position, PublishDiagnosticsParams, Url};
+        cx.update(gpui_kit::component::init);
+        let workspace = tempfile::tempdir().expect("workspace");
+        let proxy = crate::proxy_client::ProxyClient::new_for_test(
+            workspace.path().to_path_buf(),
+        );
+        let mailbox = usize::MAX - 1337;
+        let (panel, cx) = cx.add_window_view(|_, cx| {
+            super::ProblemsPanel::new(proxy.clone(), mailbox, cx)
+        });
+        let publish = |name: &str, count| {
+            let mut item = Diagnostic::default();
+            item.message = "Example issue".into();
+            item.range =
+                lsp_types::Range::new(Position::new(2, 4), Position::new(3, 8));
+            proxy.route_core(CoreNotification::PublishDiagnostics {
+                diagnostics: PublishDiagnosticsParams {
+                    uri: Url::from_file_path(workspace.path().join(name))
+                        .expect("URL"),
+                    diagnostics: vec![item; count],
+                    version: None,
+                },
+            });
+        };
+        publish("b.rs", 10_000);
+        publish("a.rs", 1);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let files = panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.count(), 10_001);
+            assert_eq!(panel.scroll.item_count(), panel.count());
+            assert_eq!(panel.files.len(), 2);
+            panel.files.clone()
+        });
+        let row = panel.read_with(cx, |panel, _| {
+            assert!(panel.scroll.bounds_for_item(9999).is_none());
+            panel.scroll.bounds_for_item(1).expect("second file")
+        });
+        cx.simulate_click(row.center(), Default::default());
+        let request =
+            crate::ross::take_open(mailbox).expect("diagnostic navigation");
+        assert_eq!(Path::new(&request.path), workspace.path().join("b.rs"));
+        assert_eq!(
+            request.location,
+            Some(OpenLocation {
+                line: 2,
+                column: OpenColumn::Utf16(4),
+                end_line: 3,
+                end_column: OpenColumn::Utf16(8),
+            })
+        );
+        publish("a.rs", 1);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        panel.read_with(cx, |panel, _| assert!(Rc::ptr_eq(&files, &panel.files)));
+        publish("a.rs", 0);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.scroll.item_count(), 10_000);
+            assert_eq!(panel.files[0].first_row, 0);
+            assert!(Arc::ptr_eq(&files[1].items, &panel.files[0].items));
+        });
+        publish("b.rs", 0);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        panel.read_with(cx, |panel, _| assert_eq!(panel.scroll.item_count(), 0));
+    }
 
     #[test]
     fn language_server_schema_preview_lists_fields_and_descriptions() {

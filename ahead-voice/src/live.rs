@@ -7,7 +7,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, SyncSender, TrySendError},
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -35,6 +35,7 @@ const NEMOTRON_INPUT_CHUNK_SAMPLES: usize =
 const PLAYBACK_SAMPLE_RATE_HZ: u32 = 24_000;
 const MAX_PROVIDER_SAMPLE_RATE_HZ: u32 = 96_000;
 const INPUT_MUTE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const SESSION_START_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SelfHostedRealtimeProfile {
@@ -259,6 +260,7 @@ pub struct LiveVoiceCall {
     events: Receiver<LiveCallEvent>,
     ready: Arc<AtomicBool>,
     event_overflowed: Arc<AtomicBool>,
+    closed_reported: std::cell::Cell<bool>,
     close: Arc<Notify>,
     input_muted: Arc<AtomicBool>,
     output_interrupted: Arc<AtomicBool>,
@@ -282,7 +284,7 @@ impl LiveVoiceCall {
             && config.api_key().is_empty()
         {
             return Err(
-                "Add an OpenAI API key in AHEAD settings before starting a call."
+                "Add an OpenAI API key in Settings → Voice Calls for this workspace."
                     .into(),
             );
         }
@@ -332,6 +334,9 @@ impl LiveVoiceCall {
         let worker = thread::Builder::new()
             .name("ahead-gpt-live".into())
             .spawn(move || {
+                // Voice may be the UI process's first TLS client. The managed
+                // agent initializes its provider in a separate proxy process.
+                codex_utils_rustls_provider::ensure_rustls_crypto_provider();
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build();
@@ -394,6 +399,7 @@ impl LiveVoiceCall {
             events,
             ready,
             event_overflowed,
+            closed_reported: Default::default(),
             close,
             input_muted,
             output_interrupted,
@@ -513,11 +519,34 @@ impl LiveVoiceCall {
     }
 
     pub fn take_events(&self) -> Vec<LiveCallEvent> {
-        let mut events = self.events.try_iter().collect::<Vec<_>>();
+        let mut events = Vec::new();
+        let disconnected = loop {
+            match self.events.try_recv() {
+                Ok(event) => events.push(event),
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
+            }
+        };
         if self.event_overflowed.swap(false, Ordering::AcqRel) {
             events.push(LiveCallEvent::Error(
                 "Voice event queue overflowed; end the call and reconnect.".into(),
             ));
+        }
+        // A worker that unwinds or fills the event queue can lose its final
+        // notification. The UI needs Closed to release the session's call lease.
+        if events.contains(&LiveCallEvent::Closed) {
+            self.closed_reported.set(true);
+        } else if disconnected && !self.closed_reported.replace(true) {
+            self.ready.store(false, Ordering::Release);
+            if !events
+                .iter()
+                .any(|event| matches!(event, LiveCallEvent::Error(_)))
+            {
+                events.push(LiveCallEvent::Error(
+                    "Voice service stopped unexpectedly. Try calling again.".into(),
+                ));
+            }
+            events.push(LiveCallEvent::Closed);
         }
         events
     }
@@ -648,6 +677,7 @@ async fn run_live(
         return;
     }
 
+    let startup_deadline = tokio::time::Instant::now() + SESSION_START_TIMEOUT;
     let mut session_ready = false;
     let mut close_deadline = None;
     let mut capture = None;
@@ -685,6 +715,13 @@ async fn run_live(
                 .as_ref()
                 .map(|(_, _, deadline)| *deadline);
             tokio::select! {
+                () = tokio::time::sleep_until(startup_deadline), if !session_ready => {
+                    emit_event(&events, &overflowed, LiveCallEvent::Error(format!(
+                        "{} did not confirm the voice session within 15 seconds. Try calling again.",
+                        config.display_name()
+                    )));
+                    break;
+                }
                 () = async {
                     if let Some(deadline) = mute_ack_deadline {
                         tokio::time::sleep_until(deadline).await;
@@ -1068,6 +1105,9 @@ async fn receive_message(
         .unwrap_or_default()
     {
         "session.started" | "session.created" | "session.updated" => {
+            if !config.is_self_hosted() && value["type"] != "session.started" {
+                return true;
+            }
             if config.is_self_hosted() && !*session_ready {
                 match parse_self_hosted_barge_in_capability(&value) {
                     Ok(supports_barge_in) => {
@@ -1388,18 +1428,22 @@ async fn receive_message(
                 }
             }
         }
-        "error" => {
+        "error" | "session.error" => {
             let message = value
                 .get("error")
                 .and_then(|error| error.get("message"))
                 .and_then(Value::as_str)
                 .or_else(|| value.get("error").and_then(Value::as_str))
+                .or_else(|| value.get("message").and_then(Value::as_str))
                 .unwrap_or("Voice server rejected a voice request");
             emit_event(
                 events,
                 overflowed,
                 LiveCallEvent::Error(message.to_string()),
             );
+            if !*session_ready {
+                return false;
+            }
         }
         "session.closed" => {
             ready.store(false, Ordering::Release);
@@ -2344,6 +2388,7 @@ mod tests {
                 events,
                 ready: Arc::new(AtomicBool::new(true)),
                 event_overflowed: Arc::new(AtomicBool::new(false)),
+                closed_reported: Default::default(),
                 close: Arc::new(Notify::new()),
                 input_muted: Arc::new(AtomicBool::new(false)),
                 output_interrupted: Arc::new(AtomicBool::new(false)),
@@ -2352,6 +2397,48 @@ mod tests {
             },
             command_receiver,
         )
+    }
+
+    #[test]
+    fn disconnected_worker_releases_call_even_without_terminal_event() {
+        let (call, _commands) = test_call(1);
+        assert!(matches!(
+            call.take_events().as_slice(),
+            [LiveCallEvent::Error(_), LiveCallEvent::Closed]
+        ));
+        assert!(!call.is_ready());
+        assert!(call.take_events().is_empty());
+    }
+
+    #[test]
+    fn first_secure_call_reaches_tls_and_reports_failed_handshake()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let call = LiveVoiceCall::connect_self_hosted(SelfHostedRealtimeConfig {
+            endpoint: format!("wss://{}", listener.local_addr()?),
+            api_key: String::new(),
+            model: "test".into(),
+            profile: SelfHostedRealtimeProfile::VllmOmniPcm16,
+            instructions: String::new(),
+            on_barge_in: None,
+        })?;
+        let server = thread::spawn(move || -> std::io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            let mut record = [0; 1];
+            stream.read_exact(&mut record)?;
+            assert_eq!(record[0], 22, "TLS handshake record");
+            Ok(())
+        });
+        let timeout = Duration::from_secs(16);
+        assert!(matches!(
+            call.events.recv_timeout(timeout)?,
+            LiveCallEvent::Error(_)
+        ));
+        assert_eq!(call.events.recv_timeout(timeout)?, LiveCallEvent::Closed);
+        server.join().map_err(|_| "TLS listener failed")??;
+        Ok(())
     }
 
     #[test]

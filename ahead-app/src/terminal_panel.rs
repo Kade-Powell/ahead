@@ -366,50 +366,56 @@ impl TerminalPanel {
     }
 
     fn start_output_pump(&self, cx: &mut Context<Self>) {
+        let Some(events) = self.active_terminal().map(TerminalBackend::events)
+        else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
-            let mut polled_after_exit = false;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+                // The PTY normally wakes us directly. An I/O failure can end
+                // Alacritty's thread without delivering a final Exit event.
+                let mut next = std::pin::pin!(events.recv());
+                let mut health_check = std::pin::pin!(
+                    cx.background_executor().timer(Duration::from_secs(2))
+                );
+                let first = std::future::poll_fn(|cx| {
+                    use std::task::Poll;
+                    if let Poll::Ready(event) = next.as_mut().poll(cx) {
+                        return Poll::Ready(event.ok());
+                    }
+                    health_check.as_mut().poll(cx).map(|_| None)
+                })
+                .await;
+                let had_events = first.is_some();
                 let running = this.update(cx, |this, cx| {
-                    let received = this
-                        .terminal
-                        .terminal
-                        .as_ref()
-                        .into_iter()
-                        .flat_map(|terminal| {
-                            terminal.events().try_iter().collect::<Vec<_>>()
-                        })
-                        .collect::<Vec<_>>();
-                    let had_events = !received.is_empty();
-                    for event in received {
+                    if let Some(event) = first {
                         this.handle_terminal_event(event, cx);
-                    }
-                    if had_events {
+                        // Bound each drain so a continuous writer yields to input.
+                        for _ in 1..256 {
+                            let Ok(event) = events.try_recv() else {
+                                break;
+                            };
+                            this.handle_terminal_event(event, cx);
+                        }
                         cx.notify();
                     }
-                    let running = this
-                        .terminal
-                        .terminal
-                        .as_ref()
-                        .is_some_and(TerminalBackend::is_running);
-                    if !running
-                        && let Some(terminal) = this.terminal.terminal.as_mut()
-                    {
-                        drop(terminal.shutdown());
-                        cx.notify();
+                    let Some(terminal) = this.terminal.terminal.as_mut() else {
+                        return false;
+                    };
+                    if terminal.is_running() || !events.is_empty() {
+                        return true;
                     }
-                    running
+                    drop(terminal.shutdown());
+                    cx.notify();
+                    false
                 });
-                if matches!(running, Ok(true)) {
-                    polled_after_exit = false;
-                } else if polled_after_exit {
+                if !matches!(running, Ok(true)) {
                     break;
-                } else {
-                    // The PTY can queue its final exit event just after this
-                    // poll and before its IO thread finishes.
-                    polled_after_exit = true;
+                }
+                if had_events {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
                 }
             }
         })
@@ -594,13 +600,11 @@ impl TerminalPanel {
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        let selected_text = self
-            .active_terminal()
-            .and_then(TerminalBackend::selected_text);
+        let mode = self.terminal_mode();
         if let Some(scroll) = terminal_scroll_action(
             event.keystroke.key.as_str(),
             event.keystroke.modifiers,
-            self.terminal_mode(),
+            mode,
         ) && self.active_terminal().is_some()
         {
             self.scroll_display(scroll);
@@ -615,11 +619,20 @@ impl TerminalPanel {
             self.select_all(cx);
             return true;
         }
-        match terminal_clipboard_action(
-            event.keystroke.key.as_str(),
-            event.keystroke.modifiers,
-            selected_text.is_some(),
-        ) {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        let mut action = terminal_clipboard_action(key, modifiers, true);
+        let mut selected_text = None;
+        if action == Some(TerminalClipboardAction::Copy) {
+            selected_text = self
+                .active_terminal()
+                .and_then(TerminalBackend::selected_text);
+            // Windows Ctrl+C falls through to the PTY if there is no selection.
+            if selected_text.is_none() {
+                action = terminal_clipboard_action(key, modifiers, false);
+            }
+        }
+        match action {
             Some(TerminalClipboardAction::Copy) => {
                 self.copy_selection_to_clipboard(selected_text, cx);
                 cx.notify();
@@ -645,7 +658,7 @@ impl TerminalPanel {
             return false;
         }
 
-        if let Some(bytes) = terminal_key_bytes(event, self.terminal_mode()) {
+        if let Some(bytes) = terminal_key_bytes(event, mode) {
             self.send_bytes(bytes);
             cx.notify();
             return true;
@@ -2179,7 +2192,9 @@ fn terminal_runs(
             }),
             selected: cell.selected,
         };
-        let character = if style.flags.contains(Flags::HIDDEN)
+        // Alacritty has already advanced to the tab stop in grid cells.
+        let character = if cell.character == '\t'
+            || style.flags.contains(Flags::HIDDEN)
             || cell.flags.contains(Flags::WIDE_CHAR_SPACER)
         {
             ' '
@@ -2388,6 +2403,26 @@ mod tests {
         tab.set_custom_title("  ");
         assert_eq!(tab.title(), "project 4");
         assert!(tab.custom_title.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn tab_cells_only_advance_one_grid_column_when_shaped() {
+        let cells = "a\t      b"
+            .chars()
+            .enumerate()
+            .map(|(column, character)| TerminalCell {
+                character,
+                foreground: TerminalColor::Named(NamedColor::Foreground),
+                background: TerminalColor::Named(NamedColor::Background),
+                flags: Flags::empty(),
+                line: 0,
+                column,
+                selected: false,
+            })
+            .collect::<Vec<_>>();
+        let runs = terminal_runs(&cells, None);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "a       b");
     }
 
     #[::core::prelude::v1::test]
@@ -2804,12 +2839,16 @@ mod terminal_clipboard_tests {
     };
     use std::time::Duration;
 
+    fn init_pty_test(cx: &mut TestAppContext) {
+        // Real PTY readers wake the event receiver from outside GPUI's test thread.
+        cx.background_executor.allow_parking();
+        cx.update(gpui_kit::component::init);
+    }
+
     async fn wait_for_pty_io(cx: &mut TestAppContext) {
         cx.background_executor
             .timer(Duration::from_millis(10))
             .await;
-        // The GPUI test clock does not wait for native PTY child processes.
-        std::thread::sleep(Duration::from_millis(10));
     }
 
     async fn wait_for_terminal_text(
@@ -2847,7 +2886,7 @@ mod terminal_clipboard_tests {
     async fn agent_terminal_auth_reports_the_child_exit_status(
         cx: &mut TestAppContext,
     ) {
-        cx.update(gpui_kit::component::init);
+        init_pty_test(cx);
         let workspace = tempfile::tempdir().expect("disposable auth workspace");
         let cwd = workspace.path().to_path_buf();
         let exit_status = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -2915,7 +2954,7 @@ mod terminal_clipboard_tests {
     async fn editor_clipboard_actions_round_trip_text_through_terminal(
         cx: &mut TestAppContext,
     ) {
-        cx.update(gpui_kit::component::init);
+        init_pty_test(cx);
         let workspace = tempfile::tempdir().expect("disposable terminal workspace");
         let cwd = workspace.path().to_string_lossy().into_owned();
         let (panel, cx) = cx.add_window_view(move |window, cx| {
@@ -3014,7 +3053,7 @@ mod terminal_clipboard_tests {
     async fn edit_menu_actions_paste_and_copy_terminal_text(
         cx: &mut TestAppContext,
     ) {
-        cx.update(gpui_kit::component::init);
+        init_pty_test(cx);
         let workspace = tempfile::tempdir().expect("disposable terminal workspace");
         let cwd = workspace.path().to_string_lossy().into_owned();
         let (panel, cx) = cx.add_window_view(move |window, cx| {
@@ -3061,7 +3100,7 @@ mod terminal_clipboard_tests {
     async fn pasted_file_path_is_shell_safe_in_the_integrated_terminal(
         cx: &mut TestAppContext,
     ) {
-        cx.update(gpui_kit::component::init);
+        init_pty_test(cx);
         let workspace = tempfile::tempdir().expect("disposable terminal workspace");
         let cwd = workspace.path().to_string_lossy().into_owned();
         let target_path = workspace
@@ -3129,7 +3168,7 @@ mod terminal_clipboard_tests {
 
     #[gpui_kit::test]
     async fn shell_osc52_copy_reaches_the_gpui_clipboard(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::component::init);
+        init_pty_test(cx);
         let workspace = tempfile::tempdir().expect("disposable terminal workspace");
         let cwd = workspace.path().to_string_lossy().into_owned();
         let (panel, cx) = cx.add_window_view(move |window, cx| {
@@ -3176,7 +3215,7 @@ mod terminal_clipboard_tests {
     async fn control_c_interrupts_the_foreground_pty_process(
         cx: &mut TestAppContext,
     ) {
-        cx.update(gpui_kit::component::init);
+        init_pty_test(cx);
         let workspace = tempfile::tempdir().expect("disposable terminal workspace");
         let cwd = workspace.path().to_string_lossy().into_owned();
         let (panel, cx) = cx.add_window_view(move |window, cx| {
@@ -3255,7 +3294,7 @@ mod terminal_clipboard_tests {
     async fn terminal_primary_selection_copy_and_middle_click_paste(
         cx: &mut TestAppContext,
     ) {
-        cx.update(gpui_kit::component::init);
+        init_pty_test(cx);
         let workspace = tempfile::tempdir().expect("disposable terminal workspace");
         let cwd = workspace.path().to_string_lossy().into_owned();
         let (panel, cx) = cx.add_window_view(move |window, cx| {
@@ -3326,7 +3365,7 @@ mod terminal_clipboard_tests {
     async fn terminal_mouse_reports_reach_an_interactive_shell(
         cx: &mut TestAppContext,
     ) {
-        cx.update(gpui_kit::component::init);
+        init_pty_test(cx);
         let workspace = tempfile::tempdir().expect("disposable terminal workspace");
         let cwd = workspace.path().to_string_lossy().into_owned();
         let (panel, cx) = cx.add_window_view(move |window, cx| {

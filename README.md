@@ -39,7 +39,7 @@ Install the AHEAD preview from GitHub with a current stable Rust toolchain.
 Check the [platform prerequisites](docs/building-from-source.md) before building.
 
 ```sh
-cargo install --locked --git https://github.com/Kade-Powell/ahead.git --tag ahead-v0.0.2 ahead
+cargo install --locked --git https://github.com/Kade-Powell/ahead.git --tag ahead-v0.0.3 ahead
 ```
 
 Run `ahead` from your project directory. Cargo installs `ahead` and

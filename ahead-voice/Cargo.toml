@@ -10,6 +10,7 @@ build = "build.rs"
 
 [dependencies]
 base64 = { workspace = true }
+codex-utils-rustls-provider = { workspace = true }
 futures-util = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }

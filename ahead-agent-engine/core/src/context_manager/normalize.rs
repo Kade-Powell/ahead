@@ -84,12 +84,23 @@ pub(crate) fn ensure_call_outputs_present(items: &mut Vec<ResponseItemEnvelope>)
                     }),
                 ));
             }
-            ResponseItem::CustomToolCall { id, call_id, .. }
-                if !custom_tool_output_ids.contains(call_id.as_str()) =>
-            {
-                error_or_panic(format!(
-                    "Custom tool call output is missing for call id: {call_id}"
-                ));
+            ResponseItem::CustomToolCall {
+                id,
+                call_id,
+                name,
+                namespace,
+                ..
+            } if !custom_tool_output_ids.contains(call_id.as_str()) => {
+                // Cancellation can stop a Code Mode cell while it awaits an
+                // editor snapshot. Resume uses the same aborted result in
+                // debug builds as it does in release builds.
+                if name == codex_code_mode::PUBLIC_TOOL_NAME && namespace.is_none() {
+                    info!("Code Mode output is missing for call id: {call_id}");
+                } else {
+                    error_or_panic(format!(
+                        "Custom tool call output is missing for call id: {call_id}"
+                    ));
+                }
                 missing_outputs_to_insert.push((
                     idx,
                     ResponseItemEnvelope::new(ResponseItem::CustomToolCallOutput {

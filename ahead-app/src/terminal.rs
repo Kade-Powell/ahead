@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -122,12 +121,17 @@ fn clear_saved_screen<T: EventListener>(terminal: &mut Term<T>) {
 
 #[derive(Clone)]
 struct TerminalEventProxy {
-    events: Sender<TerminalEvent>,
+    events: async_channel::Sender<TerminalEvent>,
 }
 
 impl EventListener for TerminalEventProxy {
     fn send_event(&self, event: TerminalEvent) {
-        drop(self.events.send(event));
+        // Alacritty can call this while holding its grid lock. Never wait for the UI.
+        if let Err(async_channel::TrySendError::Full(_)) =
+            self.events.try_send(event)
+        {
+            eprintln!("Unexpected backpressure on unbounded terminal channel");
+        }
     }
 }
 
@@ -162,7 +166,7 @@ fn terminal_window_size(columns: usize, rows: usize) -> WindowSize {
 
 pub(crate) struct TerminalBackend {
     terminal: Arc<FairMutex<Term<TerminalEventProxy>>>,
-    events: Receiver<TerminalEvent>,
+    events: async_channel::Receiver<TerminalEvent>,
     pty_sender: EventLoopSender,
     pty_thread: Option<
         std::thread::JoinHandle<(EventLoop<tty::Pty, TerminalEventProxy>, State)>,
@@ -192,7 +196,7 @@ impl TerminalBackend {
         args: Vec<String>,
         extra_env: std::collections::HashMap<String, String>,
     ) -> Result<Self, String> {
-        let (events_tx, events) = unbounded();
+        let (events_tx, events) = async_channel::unbounded();
         let dimensions = TerminalDimensions {
             columns: TERMINAL_COLUMNS,
             rows: TERMINAL_ROWS,
@@ -261,7 +265,7 @@ impl TerminalBackend {
         })
     }
 
-    pub(crate) fn events(&self) -> Receiver<TerminalEvent> {
+    pub(crate) fn events(&self) -> async_channel::Receiver<TerminalEvent> {
         self.events.clone()
     }
 
@@ -341,22 +345,33 @@ impl TerminalBackend {
         let content = terminal.renderable_content();
         let selection = content.selection;
         let cursor_shape = content.cursor.shape;
-        let mut rows = BTreeMap::<i32, Vec<TerminalCell>>::new();
+        let mut rows = Vec::with_capacity(terminal.screen_lines());
+        let mut row = Vec::with_capacity(terminal.columns());
+        let mut current_line = None;
         for indexed in content.display_iter {
             let selected = selection.is_some_and(|selection| {
                 selection.contains_cell(&indexed, indexed.point, cursor_shape)
             });
-            rows.entry(indexed.point.line.0)
-                .or_default()
-                .push(TerminalCell {
-                    character: indexed.cell.c,
-                    foreground: indexed.cell.fg,
-                    background: indexed.cell.bg,
-                    flags: indexed.cell.flags,
-                    line: indexed.point.line.0,
-                    column: indexed.point.column.0,
-                    selected,
-                });
+            // display_iter visits cells in row order, including scrolled lines.
+            if current_line != Some(indexed.point.line) {
+                if !row.is_empty() {
+                    rows.push(row);
+                    row = Vec::with_capacity(terminal.columns());
+                }
+                current_line = Some(indexed.point.line);
+            }
+            row.push(TerminalCell {
+                character: indexed.cell.c,
+                foreground: indexed.cell.fg,
+                background: indexed.cell.bg,
+                flags: indexed.cell.flags,
+                line: indexed.point.line.0,
+                column: indexed.point.column.0,
+                selected,
+            });
+        }
+        if !row.is_empty() {
+            rows.push(row);
         }
         let cursor = match content.cursor.shape {
             CursorShape::Hidden => None,
@@ -367,7 +382,7 @@ impl TerminalBackend {
             )),
         };
         TerminalSnapshot {
-            rows: rows.into_values().collect(),
+            rows,
             colors: *content.colors,
             cursor,
         }
@@ -757,10 +772,12 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(3);
         let clipboard_text = loop {
-            if let Some(text) = events.try_iter().find_map(|event| match event {
-                TerminalEvent::ClipboardStore(_, text) => Some(text),
-                _ => None,
-            }) {
+            if let Some(text) = std::iter::from_fn(|| events.try_recv().ok())
+                .find_map(|event| match event {
+                    TerminalEvent::ClipboardStore(_, text) => Some(text),
+                    _ => None,
+                })
+            {
                 break text;
             }
             assert!(

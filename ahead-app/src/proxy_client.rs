@@ -6,7 +6,7 @@
 //! predictions, diagnostics, diff branch, and DAP lifecycle.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{BufRead, BufReader, BufWriter},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -22,8 +22,8 @@ use ahead_rpc::{
     ahead::{
         AgentAuthMethod, AgentBufferSnapshot, AgentBufferSymbol, AgentCommand,
         AgentConfigOption, AgentConfigOptionValue, AgentPatchPreview,
-        AgentPlanEntry, AgentPresentationAction, AgentRuntimeState,
-        AgentTerminalAuthLaunch, AgentToolCall, AgentTurnRequestDto, AgentUsage,
+        AgentPresentationAction, AgentRuntimeState, AgentTerminalAuthLaunch,
+        AgentToolCall, AgentTurnActivity, AgentTurnRequestDto, AgentUsage,
         AgentUserInputRequest, AheadNotification, AheadRequest, CodeAnchor,
         CodeComment, ConversationMessage, ConversationMessageCursor,
         ConversationMessagePage, ExternalAcpAdapter, HarnessKind,
@@ -182,6 +182,52 @@ fn common_rope_suffix_len(
     suffix_len
 }
 
+pub(crate) struct EditorEdit {
+    pub before: Rope,
+    pub after: Rope,
+    pub start: usize,
+    pub old_end: usize,
+    pub new_end: usize,
+}
+
+impl EditorEdit {
+    fn matches(&self, previous: &Rope, current: &Rope) -> bool {
+        use ropey::extra::esoterica::ropes_are_instances;
+        // A queued notification can observe a later edit. A resync can also
+        // replace the proxy baseline with unrelated text of the same length.
+        ropes_are_instances(previous, &self.before)
+            && ropes_are_instances(current, &self.after)
+            && previous.len().checked_sub(self.old_end)
+                == current.len().checked_sub(self.new_end)
+            && previous.try_slice(self.start..self.old_end).is_ok()
+            && current.try_slice(self.start..self.new_end).is_ok()
+            // IME commits may describe the whole document as replaced.
+            && !(self.start == 0 && self.old_end == previous.len())
+    }
+}
+
+fn editor_change_delta(
+    previous: &Rope,
+    current: &Rope,
+    edit: Option<&EditorEdit>,
+) -> Option<AheadDelta> {
+    if let Some(edit) = edit.filter(|edit| edit.matches(previous, current)) {
+        if edit.old_end == edit.new_end
+            && previous.slice(edit.start..edit.old_end)
+                == current.slice(edit.start..edit.new_end)
+        {
+            return None;
+        }
+        return Some(replacement_delta(
+            previous,
+            current,
+            edit.start,
+            previous.len() - edit.old_end,
+        ));
+    }
+    editor_text_delta(previous, current)
+}
+
 fn editor_text_delta(previous: &Rope, current: &Rope) -> Option<AheadDelta> {
     let prefix_len = common_rope_prefix_len(previous, current);
     if prefix_len == previous.len() && prefix_len == current.len() {
@@ -189,6 +235,15 @@ fn editor_text_delta(previous: &Rope, current: &Rope) -> Option<AheadDelta> {
     }
     let suffix_len = common_rope_suffix_len(previous, current, prefix_len);
 
+    Some(replacement_delta(previous, current, prefix_len, suffix_len))
+}
+
+fn replacement_delta(
+    previous: &Rope,
+    current: &Rope,
+    prefix_len: usize,
+    suffix_len: usize,
+) -> AheadDelta {
     let previous_middle_end = previous.len() - suffix_len;
     let current_middle_end = current.len() - suffix_len;
     let mut operations = Vec::with_capacity(4);
@@ -207,7 +262,7 @@ fn editor_text_delta(previous: &Rope, current: &Rope) -> Option<AheadDelta> {
     if suffix_len > 0 {
         operations.push(DeltaOp::Retain(suffix_len));
     }
-    Some(AheadDelta::new(previous.len(), operations))
+    AheadDelta::new(previous.len(), operations)
 }
 
 #[derive(Clone, Debug)]
@@ -224,10 +279,17 @@ pub struct LspCompletionBatch {
 
 pub use ahead_rpc::proxy::LspCodeAction;
 
-#[derive(Clone, Debug, Default)]
-pub struct ProxyDiagnostics {
-    pub items: Vec<Diagnostic>,
-    pub version: usize,
+#[derive(Default)]
+struct WorkspaceDiagnostics {
+    files: BTreeMap<PathBuf, Arc<[Diagnostic]>>,
+    revision: u64,
+    count: usize,
+}
+
+pub(crate) struct ProblemFile {
+    pub first_row: usize,
+    pub path: PathBuf,
+    pub items: Arc<[Diagnostic]>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -244,6 +306,13 @@ pub struct LspServerStatus {
     pub quiescent: bool,
     pub message: Option<String>,
     pub on_type_formatting_triggers: Vec<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct LspReadiness {
+    pub any_ready: bool,
+    pub all_ready: bool,
+    pub has_errors: bool,
 }
 
 impl LspServerStatus {
@@ -293,6 +362,7 @@ pub(crate) struct ConversationState {
 #[derive(Clone, Debug, Default)]
 struct CachedConversation {
     messages: Vec<ConversationMessage>,
+    activity: HashMap<String, Arc<AgentTurnActivity>>,
     has_older: bool,
     loaded_page: bool,
     revision: u64,
@@ -591,8 +661,7 @@ pub struct ProxyClient {
     prediction_revisions: Mutex<PredictionRevisions>,
     prediction_subscribers: Mutex<Vec<async_channel::Sender<()>>>,
     request_seq: AtomicUsize,
-    diagnostics: Arc<Mutex<HashMap<PathBuf, ProxyDiagnostics>>>,
-    diag_version: Arc<Mutex<usize>>,
+    diagnostics: Arc<Mutex<WorkspaceDiagnostics>>,
     diagnostic_subscribers: Mutex<Vec<async_channel::Sender<()>>>,
     diff: Arc<Mutex<ProxyDiffState>>,
     editor_snapshots: Mutex<HashMap<PathBuf, Rope>>,
@@ -603,7 +672,7 @@ pub struct ProxyClient {
     language_server_schemas:
         Arc<Mutex<HashMap<String, ahead_rpc::core::LanguageServerSchemas>>>,
     /// Uncommitted attribution anchors per file, refreshed from the ahead host.
-    anchors: Arc<Mutex<HashMap<PathBuf, Vec<CodeAnchor>>>>,
+    anchors: Arc<Mutex<HashMap<PathBuf, Arc<[CodeAnchor]>>>>,
     anchor_requests: Mutex<HashMap<PathBuf, usize>>,
     debug: Arc<Mutex<DebugState>>,
     debug_configs: Arc<Mutex<Vec<RunDebugConfig>>>,
@@ -616,8 +685,6 @@ pub struct ProxyClient {
     shared_buffer_changes:
         Mutex<HashMap<(String, String), (String, SharedBufferSnapshot)>>,
     shared_buffer_subscribers: Mutex<Vec<async_channel::Sender<()>>>,
-    plans: Arc<Mutex<HashMap<String, Vec<AgentPlanEntry>>>>,
-    tool_calls: Arc<Mutex<HashMap<String, Vec<AgentToolCall>>>>,
     patch_previews: Arc<Mutex<HashMap<String, Vec<AgentPatchPreview>>>>,
     thoughts: Arc<Mutex<HashMap<String, String>>>,
     available_commands: Arc<Mutex<HashMap<String, Vec<AgentCommand>>>>,
@@ -707,8 +774,7 @@ impl ProxyClient {
             prediction_revisions: Mutex::new(PredictionRevisions::default()),
             prediction_subscribers: Mutex::new(Vec::new()),
             request_seq: AtomicUsize::new(1),
-            diagnostics: Arc::new(Mutex::new(HashMap::new())),
-            diag_version: Arc::new(Mutex::new(0)),
+            diagnostics: Arc::default(),
             diagnostic_subscribers: Mutex::new(Vec::new()),
             diff: Arc::new(Mutex::new(ProxyDiffState::default())),
             editor_snapshots: Mutex::new(HashMap::new()),
@@ -728,8 +794,6 @@ impl ProxyClient {
             shared_buffers: Arc::new(Mutex::new(HashMap::new())),
             shared_buffer_changes: Mutex::new(HashMap::new()),
             shared_buffer_subscribers: Mutex::new(Vec::new()),
-            plans: Arc::new(Mutex::new(HashMap::new())),
-            tool_calls: Arc::new(Mutex::new(HashMap::new())),
             patch_previews: Arc::new(Mutex::new(HashMap::new())),
             thoughts: Arc::new(Mutex::new(HashMap::new())),
             available_commands: Arc::new(Mutex::new(HashMap::new())),
@@ -1001,12 +1065,63 @@ impl ProxyClient {
         }
     }
 
-    pub fn diagnostics_for(&self, path: &PathBuf) -> Option<Vec<Diagnostic>> {
+    pub(crate) fn diagnostic_snapshot(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<Arc<[Diagnostic]>> {
         self.diagnostics
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|error| error.into_inner())
+            .files
             .get(path)
-            .map(|d| d.items.clone())
+            .cloned()
+    }
+
+    pub fn diagnostics_for(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<Vec<Diagnostic>> {
+        self.diagnostic_snapshot(path).map(|items| items.to_vec())
+    }
+
+    pub(crate) fn diagnostic_revision(&self) -> u64 {
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .revision
+    }
+
+    pub(crate) fn diagnostic_count(&self) -> usize {
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .count
+    }
+
+    pub(crate) fn problem_files_since(
+        &self,
+        revision: u64,
+    ) -> Option<(u64, Vec<ProblemFile>, usize)> {
+        let store = self
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if store.revision == revision {
+            return None;
+        }
+        let mut first_row = 0;
+        let mut files = Vec::new();
+        for (path, items) in &store.files {
+            if !items.is_empty() {
+                files.push(ProblemFile {
+                    first_row,
+                    path: path.clone(),
+                    items: items.clone(),
+                });
+                first_row += items.len();
+            }
+        }
+        Some((store.revision, files, store.count))
     }
 
     pub fn subscribe_diagnostics(&self) -> async_channel::Receiver<()> {
@@ -1045,16 +1160,6 @@ impl ProxyClient {
             })
     }
 
-    pub fn all_diagnostics(&self) -> Vec<(PathBuf, Vec<Diagnostic>)> {
-        self.diagnostics
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|(_, diagnostics)| !diagnostics.items.is_empty())
-            .map(|(path, diagnostics)| (path.clone(), diagnostics.items.clone()))
-            .collect()
-    }
-
     pub fn lsp_servers(&self) -> Vec<LspServerStatus> {
         let mut servers = self
             .lsp_servers
@@ -1067,14 +1172,41 @@ impl ProxyClient {
         servers
     }
 
+    pub(crate) fn lsp_readiness(&self) -> LspReadiness {
+        let servers = self
+            .lsp_servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        LspReadiness {
+            any_ready: servers.values().any(LspServerStatus::is_ready),
+            all_ready: !servers.is_empty()
+                && servers.values().all(LspServerStatus::is_ready),
+            has_errors: servers.values().any(LspServerStatus::is_error),
+        }
+    }
+
+    pub(crate) fn starting_server_names(&self) -> HashSet<String> {
+        self.lsp_servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .filter(|server| !server.is_ready() && !server.is_error())
+            .map(|server| server.name.clone())
+            .collect()
+    }
+
     pub fn supports_on_type_formatting(&self, trigger_character: &str) -> bool {
-        self.lsp_servers().iter().any(|server| {
-            server.ready
-                && server
-                    .on_type_formatting_triggers
-                    .iter()
-                    .any(|trigger| trigger == trigger_character)
-        })
+        self.lsp_servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .any(|server| {
+                server.ready
+                    && server
+                        .on_type_formatting_triggers
+                        .iter()
+                        .any(|trigger| trigger == trigger_character)
+            })
     }
 
     pub fn language_extension_issues(&self) -> Vec<LanguageExtensionIssue> {
@@ -1159,6 +1291,14 @@ impl ProxyClient {
                     Err(error) => Err(error.message),
                 });
             });
+    }
+
+    pub(crate) fn branch(&self) -> String {
+        self.diff
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .branch
+            .clone()
     }
 
     pub fn diff(&self) -> ProxyDiffState {
@@ -1714,7 +1854,7 @@ impl ProxyClient {
     }
 
     /// Cached uncommitted attribution anchors for one file.
-    pub fn anchors_for(&self, path: &PathBuf) -> Vec<CodeAnchor> {
+    pub fn anchors_for(&self, path: &PathBuf) -> Arc<[CodeAnchor]> {
         self.anchors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1918,20 +2058,27 @@ impl ProxyClient {
                 }
             }
             CoreNotification::PublishDiagnostics { diagnostics } => {
-                let path = diagnostics.uri.to_file_path().unwrap_or_default();
-                let mut version =
-                    self.diag_version.lock().unwrap_or_else(|e| e.into_inner());
-                *version += 1;
-                self.diagnostics
+                let Ok(path) = diagnostics.uri.to_file_path() else {
+                    return;
+                };
+                let mut store = self
+                    .diagnostics
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        path,
-                        ProxyDiagnostics {
-                            items: diagnostics.diagnostics,
-                            version: *version,
-                        },
-                    );
+                    .unwrap_or_else(|error| error.into_inner());
+                let items = diagnostics.diagnostics;
+                if store
+                    .files
+                    .get(&path)
+                    .is_some_and(|old| old.as_ref() == items.as_slice())
+                {
+                    return;
+                }
+                let old_count =
+                    store.files.get(&path).map_or(0, |items| items.len());
+                store.count = store.count - old_count + items.len();
+                store.files.insert(path, items.into());
+                store.revision = store.revision.wrapping_add(1);
+                drop(store);
                 self.notify_editor_metadata();
             }
             CoreNotification::DiffInfo { diff } => {
@@ -2246,14 +2393,6 @@ impl ProxyClient {
                         .is_none_or(|active| active == &turn_id)
                     {
                         streaming.insert(session_id.clone(), turn_id.clone());
-                        self.plans
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&session_id);
-                        self.tool_calls
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&session_id);
                         self.patch_previews
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -2319,10 +2458,15 @@ impl ProxyClient {
                     return;
                 }
                 self.invalidate_prediction_session(&session_id);
-                self.plans
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(session_id, entries);
+                let mut conversations =
+                    self.conversations.lock().unwrap_or_else(|e| e.into_inner());
+                let activity = conversations
+                    .entry(session_id)
+                    .or_default()
+                    .activity
+                    .entry(turn_id)
+                    .or_default();
+                Arc::make_mut(activity).plan = Some(entries);
             }
             AheadNotification::AgentToolCall {
                 session_id,
@@ -2334,10 +2478,18 @@ impl ProxyClient {
                 {
                     return;
                 }
-                let mut tool_calls =
-                    self.tool_calls.lock().unwrap_or_else(|e| e.into_inner());
-                let calls = tool_calls.entry(session_id).or_default();
-                upsert_agent_tool_call(calls, call);
+                let mut conversations =
+                    self.conversations.lock().unwrap_or_else(|e| e.into_inner());
+                let activity = conversations
+                    .entry(session_id)
+                    .or_default()
+                    .activity
+                    .entry(turn_id)
+                    .or_default();
+                upsert_agent_tool_call(
+                    &mut Arc::make_mut(activity).tool_calls,
+                    call,
+                );
             }
             AheadNotification::AgentPatchProgress {
                 session_id,
@@ -2494,22 +2646,38 @@ impl ProxyClient {
         }
     }
 
-    pub fn plan(&self, session_id: &str) -> Vec<AgentPlanEntry> {
-        self.plans
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default()
+    fn restore_turn_activity(&self, session_id: &str, runtime: &AgentRuntimeState) {
+        if let Some(turn_id) = &runtime.turn_id {
+            let mut conversations = self
+                .conversations
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let activity = conversations
+                .entry(session_id.into())
+                .or_default()
+                .activity
+                .entry(turn_id.clone())
+                .or_default();
+            let activity = Arc::make_mut(activity);
+            activity.plan.get_or_insert_with(|| runtime.plan.clone());
+            if activity.tool_calls.is_empty() {
+                activity.tool_calls.clone_from(&runtime.tool_calls);
+            }
+        }
     }
 
-    pub fn tool_calls(&self, session_id: &str) -> Vec<AgentToolCall> {
-        self.tool_calls
+    pub fn turn_activity(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Option<Arc<AgentTurnActivity>> {
+        self.conversations
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
+            .get(session_id)?
+            .activity
+            .get(turn_id)
             .cloned()
-            .unwrap_or_default()
     }
 
     pub fn patch_previews(&self, session_id: &str) -> Vec<AgentPatchPreview> {
@@ -2871,6 +3039,9 @@ impl ProxyClient {
             let conversation =
                 self.conversation_page(&session_id, None, CONVERSATION_PAGE_SIZE)?;
             let runtime_state = self.agent_runtime_state(&session_id);
+            if let Some(runtime) = &runtime_state {
+                self.restore_turn_activity(&session_id, runtime);
+            }
             let usage = runtime_state.as_ref().and_then(|state| state.usage.clone());
             if let Some(usage) = &usage {
                 self.usage
@@ -3175,7 +3346,15 @@ impl ProxyClient {
                 code: 0,
                 message: error.to_string(),
             })?;
-        Ok(self.merge_conversation_page(session_id, is_older_page, revision, page))
+        self.merge_conversation_page(session_id, is_older_page, revision, page);
+        let mut messages = Vec::new();
+        let mut has_older = false;
+        self.sync_cached_messages(session_id, &mut messages, &mut has_older);
+        Ok(ConversationMessagePage {
+            messages,
+            has_older,
+            activity: Default::default(),
+        })
     }
 
     fn merge_conversation_page(
@@ -3184,7 +3363,7 @@ impl ProxyClient {
         is_older_page: bool,
         revision: u64,
         page: ConversationMessagePage,
-    ) -> ConversationMessagePage {
+    ) {
         let mut conversations = self
             .conversations
             .lock()
@@ -3194,6 +3373,12 @@ impl ProxyClient {
             conversation.has_older = page.has_older;
         }
         conversation.loaded_page = true;
+        for (turn_id, activity) in page.activity {
+            conversation
+                .activity
+                .entry(turn_id)
+                .or_insert_with(|| Arc::new(activity));
+        }
         for message in page.messages {
             if let Some(existing) = conversation
                 .messages
@@ -3210,10 +3395,6 @@ impl ProxyClient {
         conversation.messages.sort_by(|left, right| {
             (left.sequence, &left.id).cmp(&(right.sequence, &right.id))
         });
-        ConversationMessagePage {
-            messages: conversation.messages.clone(),
-            has_older: conversation.has_older,
-        }
     }
 
     pub fn cached_conversation(
@@ -3227,18 +3408,29 @@ impl ProxyClient {
             .map(|conversation| conversation.messages.clone())
     }
 
-    pub(crate) fn cached_conversation_page(
+    pub(crate) fn sync_cached_messages(
         &self,
         session_id: &str,
-    ) -> Option<ConversationMessagePage> {
-        self.conversations
+        rows: &mut Vec<ConversationMessage>,
+        has_older: &mut bool,
+    ) {
+        let conversations = self
+            .conversations
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(session_id)
-            .map(|conversation| ConversationMessagePage {
-                messages: conversation.messages.clone(),
-                has_older: conversation.has_older,
-            })
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(conversation) = conversations.get(session_id) else {
+            return;
+        };
+        *has_older = conversation.has_older;
+        // Usually just the streaming reply has changed. Keep allocations for
+        // unchanged history, including when a notification updates only tools.
+        rows.truncate(conversation.messages.len());
+        for (row, current) in rows.iter_mut().zip(&conversation.messages) {
+            if row != current {
+                row.clone_from(current);
+            }
+        }
+        rows.extend_from_slice(&conversation.messages[rows.len()..]);
     }
 
     async fn ahead_response<T: serde::de::DeserializeOwned + Send + 'static>(
@@ -3301,7 +3493,11 @@ impl ProxyClient {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let latest_turn = streaming.get(session_id).cloned().or_else(|| {
-                self.cached_conversation(session_id)?
+                self.conversations
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(session_id)?
+                    .messages
                     .iter()
                     .rev()
                     .find(|message| message.role == "agent")
@@ -3309,16 +3505,7 @@ impl ProxyClient {
             });
             if runtime.turn_id == latest_turn {
                 // Notifications received during the durable read are newer than this snapshot.
-                self.plans
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .entry(session_id.into())
-                    .or_insert_with(|| runtime.plan.clone());
-                self.tool_calls
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .entry(session_id.into())
-                    .or_insert_with(|| runtime.tool_calls.clone());
+                self.restore_turn_activity(session_id, runtime);
                 self.available_commands
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -4444,6 +4631,15 @@ impl ProxyClient {
 
     pub fn sync_editor_snapshot(&self, path: PathBuf, content: String) {
         let rope = Rope::from(content.as_str());
+        self.sync_snapshot(path, rope, content);
+    }
+
+    pub(crate) fn sync_editor_rope(&self, path: PathBuf, rope: Rope) {
+        let content = rope.to_string();
+        self.sync_snapshot(path, rope, content);
+    }
+
+    fn sync_snapshot(&self, path: PathBuf, rope: Rope, content: String) {
         let previous = self
             .editor_snapshots
             .lock()
@@ -4460,16 +4656,25 @@ impl ProxyClient {
     }
 
     pub fn update_editor_rope(&self, path: PathBuf, content: Rope) {
+        self.update_editor_change(path, content, None);
+    }
+
+    pub(crate) fn update_editor_change(
+        &self,
+        path: PathBuf,
+        content: Rope,
+        edit: Option<&EditorEdit>,
+    ) {
         let mut snapshots = self
             .editor_snapshots
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(previous) = snapshots.get_mut(&path) {
-            if let Some(delta) = editor_text_delta(previous, &content) {
+            if let Some(delta) = editor_change_delta(previous, &content, edit) {
                 self.invalidate_prediction_buffer(&path);
                 self.proxy_rpc.editor_edit(path, delta);
-                *previous = content;
             }
+            *previous = content;
         } else {
             self.invalidate_prediction_buffer(&path);
             self.proxy_rpc
@@ -5622,6 +5827,92 @@ mod tests {
                 !matches!(change, "consumed" | "rescan"),
                 "{change}"
             );
+        }
+    }
+
+    #[test]
+    fn editor_change_accepts_only_matching_snapshot_pairs() {
+        use super::{EditorEdit, editor_change_delta};
+        use ropey::Rope;
+        let before = Rope::from("aé🍋z");
+        let after = Rope::from("aβz");
+        let edit = EditorEdit {
+            before: before.clone(),
+            after: after.clone(),
+            start: 1,
+            old_end: 7,
+            new_end: 3,
+        };
+        assert!(edit.matches(&before, &after));
+        let resynced = Rope::from("bé🍋z");
+        let queued = Rope::from("aβx");
+        assert!(!edit.matches(&resynced, &after));
+        assert!(!edit.matches(&before, &queued));
+        for (old, new) in
+            [(&before, &after), (&resynced, &after), (&before, &queued)]
+        {
+            let delta =
+                editor_change_delta(old, new, Some(&edit)).expect("replacement");
+            assert_eq!(&delta.apply(old), new);
+        }
+        let invalid = EditorEdit { start: 2, ..edit };
+        assert!(!invalid.matches(&before, &after));
+        let full = EditorEdit {
+            start: 0,
+            old_end: before.len(),
+            new_end: after.len(),
+            ..invalid
+        };
+        assert!(!full.matches(&before, &after));
+        let noop = EditorEdit {
+            after: before.clone(),
+            start: 1,
+            old_end: 3,
+            new_end: 3,
+            ..full
+        };
+        assert!(editor_change_delta(&before, &before, Some(&noop)).is_none());
+    }
+
+    #[test]
+    #[ignore = "manual comparison of editor delta construction latency"]
+    fn editor_change_latency() {
+        use super::{EditorEdit, editor_change_delta};
+        use std::{hint::black_box, time::Instant};
+        for rows in [500, 50_000] {
+            let line = "const value = 'café';\n";
+            let before = ropey::Rope::from(line.repeat(rows));
+            let mut samples = [Vec::new(), Vec::new()];
+            for index in 0..110 {
+                let start = (index * 3571 % rows) * line.len() + 6;
+                let mut after = before.clone();
+                after.insert(start, "x");
+                let edit = EditorEdit {
+                    before: before.clone(),
+                    after,
+                    start,
+                    old_end: start,
+                    new_end: start + 1,
+                };
+                for (times, hint) in samples.iter_mut().zip([None, Some(&edit)]) {
+                    let now = Instant::now();
+                    let delta =
+                        black_box(editor_change_delta(&before, &edit.after, hint))
+                            .expect("insert");
+                    let elapsed = now.elapsed();
+                    assert_eq!(delta.apply(&before), edit.after);
+                    if index >= 10 {
+                        times.push(elapsed);
+                    }
+                }
+            }
+            for (label, mut times) in ["scan", "event"].into_iter().zip(samples) {
+                times.sort_unstable();
+                eprintln!(
+                    "{rows} rows, {label}: median {:?}, p95 {:?}",
+                    times[49], times[94]
+                );
+            }
         }
     }
 
@@ -7286,6 +7577,14 @@ mod tests {
             assert_eq!(client.lsp_servers().len(), 1);
             assert_eq!(client.lsp_servers()[0].is_ready(), ready);
             assert_eq!(client.lsp_servers()[0].is_error(), error);
+            let readiness = client.lsp_readiness();
+            assert_eq!(readiness.any_ready, ready);
+            assert_eq!(readiness.all_ready, ready);
+            assert_eq!(readiness.has_errors, error);
+            assert_eq!(
+                client.starting_server_names().contains("vtsls"),
+                !ready && !error
+            );
             assert_eq!(client.supports_on_type_formatting("}"), ready);
             assert!(!client.supports_on_type_formatting(";"));
         }
@@ -7506,6 +7805,34 @@ mod tests {
     }
 
     #[test]
+    fn restored_runtime_activity_is_scoped_to_its_session_and_turn() {
+        let client = test_client();
+        let runtime = ahead_rpc::ahead::AgentRuntimeState {
+            turn_id: Some("last-turn".into()),
+            tool_calls: (0..73)
+                .map(|index| AgentToolCall {
+                    id: index.to_string(),
+                    title: "file_search".into(),
+                    status: "completed".into(),
+                    kind: "search".into(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        client.restore_turn_activity("thread", &runtime);
+        assert_eq!(
+            client
+                .turn_activity("thread", "last-turn")
+                .expect("restored steps")
+                .tool_calls
+                .len(),
+            73
+        );
+        assert!(client.turn_activity("thread", "earlier").is_none());
+        assert!(client.turn_activity("another", "last-turn").is_none());
+    }
+
+    #[test]
     fn updates_tool_calls_by_runtime_id() {
         let mut calls = Vec::new();
         upsert_agent_tool_call(
@@ -7696,8 +8023,7 @@ mod tests {
         assert_eq!(client.active_turn_id("session").as_deref(), Some("current"));
         assert!(client.conversations.lock().unwrap().is_empty());
         assert!(client.thought("session").is_empty());
-        assert!(client.plan("session").is_empty());
-        assert!(client.tool_calls("session").is_empty());
+        assert!(client.turn_activity("session", "stale").is_none());
         assert!(client.usage("session").is_none());
         assert!(usage_updates.try_recv().is_err());
         assert!(client.pending_user_input("session").is_none());

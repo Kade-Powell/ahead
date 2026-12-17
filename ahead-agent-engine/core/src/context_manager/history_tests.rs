@@ -1649,11 +1649,20 @@ fn normalize_adds_missing_output_for_function_call() {
 #[cfg(not(debug_assertions))]
 #[test]
 fn normalize_adds_missing_output_for_custom_tool_call() {
+    check_missing_custom_output("custom");
+}
+
+#[test]
+fn normalize_resumes_interrupted_code_mode_cell() {
+    check_missing_custom_output(codex_code_mode::PUBLIC_TOOL_NAME);
+}
+
+fn check_missing_custom_output(name: &str) {
     let items = vec![ResponseItem::CustomToolCall {
         id: None,
         status: None,
         call_id: "tool-x".to_string(),
-        name: "custom".to_string(),
+        name: name.to_string(),
         namespace: None,
         input: "{}".to_string(),
         internal_chat_message_metadata_passthrough: None,
@@ -1669,7 +1678,7 @@ fn normalize_adds_missing_output_for_custom_tool_call() {
                 id: None,
                 status: None,
                 call_id: "tool-x".to_string(),
-                name: "custom".to_string(),
+                name: name.to_string(),
                 namespace: None,
                 input: "{}".to_string(),
                 internal_chat_message_metadata_passthrough: None,

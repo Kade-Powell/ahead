@@ -1228,8 +1228,7 @@ pub struct SessionPanel {
     accepted_turn_id: Option<String>,
     turn_cancel_requested: bool,
     turn_cancel_task: Option<Task<()>>,
-    pub plan_entries: Vec<ahead_rpc::ahead::AgentPlanEntry>,
-    pub tool_calls: Vec<ahead_rpc::ahead::AgentToolCall>,
+    expanded_activity: HashSet<String>,
     pub patch_previews: Vec<ahead_rpc::ahead::AgentPatchPreview>,
     pub thought: String,
     pub available_commands: Vec<ahead_rpc::ahead::AgentCommand>,
@@ -1958,6 +1957,22 @@ fn agent_display_name(
     }
 }
 
+fn activity_title(call: &ahead_rpc::ahead::AgentToolCall, repeats: usize) -> String {
+    let title = match call.title.as_str() {
+        "file_search" => "Search files",
+        "read_editor_buffer" => "Read editor buffer",
+        "present_code" => "Show code",
+        "apply_patch" => "Edit files",
+        "" => &call.kind,
+        title => title,
+    };
+    if repeats > 1 {
+        format!("{title} ×{repeats}")
+    } else {
+        title.to_owned()
+    }
+}
+
 /// Render transcript Markdown with gpui-kit's native TextView.
 ///
 /// This keeps parsing, code blocks, tables, selection, and link handling in
@@ -2443,8 +2458,7 @@ impl SessionPanel {
             accepted_turn_id: None,
             turn_cancel_requested: false,
             turn_cancel_task: None,
-            plan_entries: Vec::new(),
-            tool_calls: Vec::new(),
+            expanded_activity: HashSet::new(),
             patch_previews: Vec::new(),
             thought: String::new(),
             available_commands: Vec::new(),
@@ -2461,7 +2475,7 @@ impl SessionPanel {
             harness_warning: None,
             pending_user_input: None,
             user_input_answers: HashMap::new(),
-            checkpoint_status: "No checkpoint exported".into(),
+            checkpoint_status: "".into(),
             code: None,
             buffers: Vec::new(),
             harness_kind: ahead_rpc::ahead::HarnessKind::Ahead,
@@ -2953,8 +2967,7 @@ impl SessionPanel {
             .as_ref()
             .is_some_and(|proxy| proxy.is_streaming(&session_id));
         self.turn_starting = false;
-        self.plan_entries.clear();
-        self.tool_calls.clear();
+        self.expanded_activity.clear();
         self.patch_previews.clear();
         self.thought.clear();
         self.available_commands.clear();
@@ -3076,8 +3089,7 @@ impl SessionPanel {
         self.sync_editor_comments(cx);
         self.conversation_has_older = false;
         self.loading_older_messages = false;
-        self.plan_entries.clear();
-        self.tool_calls.clear();
+        self.expanded_activity.clear();
         self.patch_previews.clear();
         self.thought.clear();
         self.available_commands.clear();
@@ -3692,7 +3704,9 @@ impl SessionPanel {
                 }
                 ahead_voice::LiveCallEvent::AudioOutput(_) => {}
                 ahead_voice::LiveCallEvent::Closed => {
-                    let status = if self.voice_openai {
+                    let status = if let Some(error) = &self.voice_error {
+                        format!("Voice call error: {error}")
+                    } else if self.voice_openai {
                         if self.voice_session_finalized {
                             match self.voice_usage_seconds {
                                 Some(seconds) => format!(
@@ -4433,7 +4447,7 @@ impl SessionPanel {
                                 review.turn_id = Some(turn_id.clone());
                             }
                         }
-                        panel.status = format!("Streaming… ({turn_id})").into();
+                        panel.status = "Working…".into();
                         if let (Some(proxy), Some(session_id)) =
                             (panel.proxy.clone(), panel.session_id.clone())
                         {
@@ -4577,8 +4591,7 @@ impl SessionPanel {
                                 review.turn_id = Some(new_turn_id.clone());
                             }
                         }
-                        panel.status =
-                            format!("Streaming retry… ({new_turn_id})").into();
+                        panel.status = "Retrying…".into();
                         if let (Some(proxy), Some(session_id)) =
                             (panel.proxy.clone(), panel.session_id.clone())
                         {
@@ -5086,10 +5099,11 @@ impl SessionPanel {
         session_id: &str,
     ) {
         let was_streaming = self.streaming;
-        if let Some(page) = proxy.cached_conversation_page(session_id) {
-            self.conversation = page.messages;
-            self.conversation_has_older = page.has_older;
-        }
+        proxy.sync_cached_messages(
+            session_id,
+            &mut self.conversation,
+            &mut self.conversation_has_older,
+        );
         if let Some(turn_id) = self.accepted_turn_id.as_deref() {
             let observed = proxy.active_turn_id(session_id).as_deref()
                 == Some(turn_id)
@@ -5108,8 +5122,6 @@ impl SessionPanel {
         // Acceptance and the first streaming notification can arrive on separate UI ticks.
         self.streaming =
             proxy.is_streaming(session_id) || self.accepted_turn_id.is_some();
-        self.plan_entries = proxy.plan(session_id);
-        self.tool_calls = proxy.tool_calls(session_id);
         self.patch_previews = proxy.patch_previews(session_id);
         self.thought = proxy.thought(session_id);
         self.available_commands = proxy.available_commands(session_id);
@@ -5559,6 +5571,288 @@ impl SessionPanel {
         cx.notify();
     }
 
+    fn render_turn_activity(
+        &self,
+        message: &ahead_rpc::ahead::ConversationMessage,
+        panel: &Entity<Self>,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        if message.role != "agent"
+            || self.session_id.as_deref() != Some(message.session_id.as_str())
+        {
+            return None;
+        }
+        let activity = self
+            .proxy
+            .as_ref()?
+            .turn_activity(&message.session_id, &message.turn_id)?;
+        let calls = &activity.tool_calls;
+        let plan = activity.plan.as_deref().unwrap_or_default();
+        if calls.is_empty() && plan.is_empty() {
+            return None;
+        }
+        let message_id = &message.id;
+        let open = self.expanded_activity.contains(message_id);
+        let muted = cx.theme().muted_foreground;
+        let border_color = cx.theme().border;
+        let failed = calls
+            .iter()
+            .filter(|call| matches!(call.status.as_str(), "failed" | "error"))
+            .count();
+        let running = calls.iter().rev().find(|call| {
+            matches!(
+                call.status.as_str(),
+                "pending" | "running" | "streaming" | "in_progress"
+            )
+        });
+        let mut label = format!(
+            "{} {}",
+            calls.len(),
+            if calls.len() == 1 { "step" } else { "steps" }
+        );
+        if !plan.is_empty() {
+            let done = plan
+                .iter()
+                .filter(|entry| entry.status == "completed")
+                .count();
+            if calls.is_empty() {
+                label.clear();
+            } else {
+                label.push_str(" · ");
+            }
+            label.push_str(&format!("Plan {done}/{}", plan.len()));
+        }
+        if failed > 0 {
+            label.push_str(&format!(" · {failed} failed"));
+        }
+        if message.status == "streaming"
+            && let Some(call) = running
+        {
+            let title = activity_title(call, 1);
+            let mut chars = title.chars();
+            label.push_str(" · ");
+            label.extend(chars.by_ref().take(32));
+            if chars.next().is_some() {
+                label.push('…');
+            }
+        }
+        let id = message.id.clone();
+        let trigger =
+            Button::new(SharedString::from(format!("activity-{message_id}")))
+                .ghost()
+                .xsmall()
+                .icon(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .label(label)
+                .tooltip(if open {
+                    "Hide agent activity"
+                } else {
+                    "Show agent activity"
+                })
+                .on_click(window.listener_for(panel, move |this, _, _, cx| {
+                    if !this.expanded_activity.remove(&id) {
+                        this.expanded_activity.insert(id.clone());
+                    }
+                    if let Some(index) =
+                        this.conversation.iter().position(|row| row.id == id)
+                    {
+                        this.conversation_scroller.update(cx, |scroller, cx| {
+                            scroller.remeasure_items(index..index + 1, cx)
+                        });
+                    }
+                    cx.notify();
+                }));
+        let group = gpui_kit::component::collapsible::Collapsible::new()
+            .w_full()
+            .min_w_0()
+            .open(open)
+            .child(trigger);
+        if !open {
+            return Some(group.into_any_element());
+        }
+        let is_latest = self
+            .conversation
+            .iter()
+            .rev()
+            .find(|row| row.role == "agent")
+            .is_some_and(|row| row.id == message.id);
+        let mut steps: Vec<(&ahead_rpc::ahead::AgentToolCall, usize)> = Vec::new();
+        for call in calls.iter() {
+            if let Some((previous, count)) = steps.last_mut()
+                && previous.title == call.title
+                && previous.kind == call.kind
+                && previous.status == call.status
+                && !matches!(call.kind.as_str(), "edit" | "fileChange")
+                && !self.patch_previews.iter().any(|preview| {
+                    preview.call_id == previous.id || preview.call_id == call.id
+                })
+            {
+                *count += 1;
+            } else {
+                steps.push((call, 1));
+            }
+        }
+        let details = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .pl_2()
+            .children(plan.iter().enumerate().map(|(index, entry)| {
+                Marker::new()
+                    .id(SharedString::from(format!(
+                        "agent-plan-{message_id}-{index}"
+                    )))
+                    .icon(MarkerIcon::new().child(if entry.status == "completed" {
+                        IconName::CircleCheck
+                    } else {
+                        IconName::Circle
+                    }))
+                    .content(
+                        MarkerContent::new().child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.))
+                                        .child(entry.content.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(muted)
+                                        .child(entry.status.replace('_', " ")),
+                                ),
+                        ),
+                    )
+            }))
+            .when(is_latest && !self.thought.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(muted)
+                        .child(self.thought.clone()),
+                )
+            })
+            .children(steps.into_iter().enumerate().map(
+                |(index, (call, repeats))| {
+                    let icon = match call.kind.as_str() {
+                        "shell" | "terminal" | "commandExecution" => {
+                            IconName::Terminal
+                        }
+                        "file" | "edit" | "fileChange" => IconName::File,
+                        "search" | "web" | "file_search" => IconName::Search,
+                        _ => IconName::Wrench,
+                    };
+                    let is_loading = matches!(
+                        call.status.as_str(),
+                        "pending" | "running" | "streaming" | "in_progress"
+                    );
+                    let preview = self
+                        .patch_previews
+                        .iter()
+                        .find(|preview| is_latest && preview.call_id == call.id);
+                    let mono_font = cx.theme().mono_font_family.clone();
+                    let content = v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .child(activity_title(call, repeats)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(muted)
+                                        .child(call.status.replace('_', " ")),
+                                ),
+                        )
+                        .when_some(preview, |content, preview| {
+                            content.child(
+                                v_flex()
+                                    .debug_selector(|| "agent-patch-preview".into())
+                                    .w_full()
+                                    .min_w_0()
+                                    .max_h(px(160.))
+                                    .gap_1()
+                                    .p_1()
+                                    .overflow_y_scrollbar()
+                                    .border_1()
+                                    .border_color(border_color)
+                                    .children(preview.files.iter().map(|file| {
+                                        v_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(10.))
+                                                    .text_color(muted)
+                                                    .child(file.path.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .font_family(mono_font.clone())
+                                                    .text_size(px(10.))
+                                                    .child(file.diff.clone()),
+                                            )
+                                    }))
+                                    .when(preview.truncated, |container| {
+                                        container.child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(muted)
+                                                .child("Preview clipped"),
+                                        )
+                                    }),
+                            )
+                        });
+                    Marker::new()
+                        .id(SharedString::from(format!(
+                            "agent-tool-call-{message_id}-{index}"
+                        )))
+                        .role(gpui_kit::Role::Status)
+                        .with_variant(MarkerVariant::Plain)
+                        .loading(is_loading)
+                        .with_loading_style(MarkerLoadingStyle::Shimmer)
+                        .border_l_2()
+                        .border_color(cx.theme().magenta)
+                        .pl_2()
+                        .icon(MarkerIcon::new().child(icon))
+                        .content(MarkerContent::new().child(content))
+                },
+            ));
+        let details = div()
+            .id(SharedString::from(format!("activity-steps-{message_id}")))
+            .w_full()
+            .min_w_0()
+            .max_h(px(208.))
+            .overflow_y_scroll()
+            .child(details);
+        Some(group.content(details).into_any_element())
+    }
+
     fn sync_conversation_scroller(
         &mut self,
         remeasure_last: bool,
@@ -5688,10 +5982,16 @@ impl SessionPanel {
             }
             return;
         }
+        let was_streaming = self.streaming;
         self.streaming |= proxy_is_streaming;
         self.service_buffer_snapshot_requests(cx);
-        let was_streaming = self.streaming;
-        self.refresh_conversation(&proxy, &session_id, cx);
+        if was_streaming && proxy_is_streaming {
+            // Live notifications already contain deltas and tool updates.
+            // Reconcile with storage at turn boundaries, not on every UI tick.
+            self.mirror_conversation_cache(&proxy, &session_id);
+        } else {
+            self.refresh_conversation(&proxy, &session_id, cx);
+        }
         self.sync_conversation_scroller(was_streaming || self.streaming, cx);
         if let Some(code) = self.code.clone() {
             code.update(cx, |code, _| code.refresh_attribution());
@@ -6770,8 +7070,7 @@ impl SessionPanel {
                         panel.code_comments.clear();
                         panel.shared_terminal_output.clear();
                         panel.work_items.clear();
-                        panel.plan_entries.clear();
-                        panel.tool_calls.clear();
+                        panel.expanded_activity.clear();
                         panel.patch_previews.clear();
                         panel.thought.clear();
                         panel.attached_files.clear();
@@ -6835,8 +7134,7 @@ impl SessionPanel {
                         panel.code_comments.clear();
                         panel.shared_terminal_output.clear();
                         panel.work_items.clear();
-                        panel.plan_entries.clear();
-                        panel.tool_calls.clear();
+                        panel.expanded_activity.clear();
                         panel.patch_previews.clear();
                         panel.thought.clear();
                         panel.sync_conversation_scroller(false, cx);
@@ -8317,7 +8615,6 @@ impl Render for SessionPanel {
         } else {
             format!("{agent_label} side thread")
         };
-        let conversation = std::rc::Rc::new(self.conversation.clone());
         let code_comments = std::rc::Rc::new(self.code_comments.clone());
         let has_older_messages = self.conversation_has_older;
         let loading_older_messages = self.loading_older_messages;
@@ -8850,7 +9147,7 @@ impl Render for SessionPanel {
                     )
                 })
                 .into_any_element()
-        } else if conversation.is_empty() {
+        } else if self.conversation.is_empty() {
             div()
                 .flex_1()
                 .min_h_0()
@@ -8879,8 +9176,9 @@ impl Render for SessionPanel {
             let scroller = MessageScroller::new(
                 "conversation",
                 self.conversation_scroller.clone(),
-                move |index, window, _cx| {
-                    let Some(message) = conversation.get(index) else {
+                move |index, window, cx| {
+                    let panel = message_panel.read(cx);
+                    let Some(message) = panel.conversation.get(index) else {
                         return div().into_any_element();
                     };
                     let is_human = message.role == "human"
@@ -8895,7 +9193,7 @@ impl Render for SessionPanel {
                     } else if is_human {
                         if message.actor_id == "human" { "You".to_string() } else { message.actor_id.clone() }
                     } else if is_streaming {
-                        format!("{agent_label_for_messages} · streaming")
+                        agent_label_for_messages.clone()
                     } else if message.status == "cancelled" {
                         format!("{agent_label_for_messages} · cancelled")
                     } else if message.status == "failed" {
@@ -8954,7 +9252,7 @@ impl Render for SessionPanel {
                             )
                             .footer(MessageFooter::new().child(
                                 h_flex().gap_2()
-                                    .child(Clipboard::new(clipboard_id.clone()).value(content))
+                                    .child(Clipboard::new(clipboard_id.clone()).tooltip("Copy message").value(content))
                                     .children(linked_comments.iter().map(|comment| {
                                         let comment = comment.clone();
                                         let label = format!("{}:{}", comment.path, comment.range.start.line + 1);
@@ -8969,7 +9267,10 @@ impl Render for SessionPanel {
                                     })),
                             ))
                     } else {
-                        let agent_content = if is_streaming
+                        let activity = panel.render_turn_activity(message, &message_panel, window, cx);
+                        let agent_content = if is_streaming && activity.is_some() && content.trim().is_empty() {
+                            div().into_any_element()
+                        } else if is_streaming
                             && content.trim().is_empty()
                         {
                             Marker::new()
@@ -9001,6 +9302,7 @@ impl Render for SessionPanel {
                                         .into_any_element()
                                 } else {
                                     div()
+                                        .w_full().min_w_0()
                                         .text_size(px(13.))
                                         .line_height(px(20.))
                                         .text_color(text_color)
@@ -9027,12 +9329,18 @@ impl Render for SessionPanel {
                                         .child(header),
                                 ),
                             )
-                            .content(MessageContent::new().child(agent_content))
+                            .content(MessageContent::new().child(
+                                v_flex().w_full().min_w_0().gap_1()
+                                    .children(activity)
+                                    .child(agent_content)
+                            ))
                             .footer(
                                 MessageFooter::new().child(
                                     h_flex()
                                         .gap_2()
-                                        .child(Clipboard::new(clipboard_id).value(content))
+                                        .when(!content.trim().is_empty(), |bar| bar.child(
+                                        Clipboard::new(clipboard_id).tooltip("Copy reply").value(content)
+                                    ))
                                         .children(linked_comments.iter().map(|comment| {
                                             let comment = comment.clone();
                                             let label = format!("{}:{}", comment.path, comment.range.start.line + 1);
@@ -9154,7 +9462,9 @@ impl Render for SessionPanel {
                                 )),
                             )
                         })
-                        .child(row)
+                        .child(row
+                            .id(SharedString::from(format!("chat-message-{message_id}")))
+                            .role(gpui_kit::Role::ListItem))
                         .into_any_element()
                 },
             )
@@ -9650,211 +9960,6 @@ impl Render for SessionPanel {
                     .p_3()
                     .gap_3()
                     .child(message_scroller)
-                    .when(!self.thought.is_empty(), |el| {
-                        el.child(
-                            v_flex()
-                                .w_full()
-                                .min_w_0()
-                                .p_2()
-                                .gap_1()
-                                .bg(card_bg)
-                                .border_1()
-                                .border_color(border_color)
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .text_color(muted)
-                                        .child(IconName::CircleDot)
-                                        .child("Thinking"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(muted)
-                                        .child(self.thought.clone()),
-                                ),
-                        )
-                    })
-                    .when(!self.plan_entries.is_empty(), |el| {
-                        el.child(
-                            v_flex()
-                                .w_full()
-                                .min_w_0()
-                                .p_2()
-                                .gap_1()
-                                .bg(card_bg)
-                                .border_1()
-                                .border_color(border_color)
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(IconName::ListTodo)
-                                        .child("Agent plan"),
-                                )
-                                .children(self.plan_entries.iter().enumerate().map(
-                                    |(index, entry)| {
-                                        Marker::new()
-                                            .id(SharedString::from(format!(
-                                                "agent-plan-entry-{index}"
-                                            )))
-                                            .icon(MarkerIcon::new().child(
-                                                if entry.status == "completed" {
-                                                    IconName::CircleCheck
-                                                } else {
-                                                    IconName::Circle
-                                                },
-                                            ))
-                                            .content(
-                                                MarkerContent::new().child(
-                                                    h_flex()
-                                                        .w_full()
-                                                        .min_w_0()
-                                                        .justify_between()
-                                                        .gap_2()
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .child(entry.content.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(10.))
-                                                                .text_color(muted)
-                                                                .child(entry.status.clone()),
-                                                        ),
-                                                ),
-                                            )
-                                    },
-                                )),
-                        )
-                    })
-                    .when(!self.tool_calls.is_empty(), |el| {
-                        el.child(
-                            v_flex()
-                                .w_full()
-                                .min_w_0()
-                                .p_2()
-                                .gap_1()
-                                .bg(card_bg)
-                                .border_1()
-                                .border_color(border_color)
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(IconName::Wrench)
-                                        .child("Agent activity"),
-                                )
-                                .children(self.tool_calls.iter().enumerate().map(
-                                    |(index, call)| {
-                                        let icon = match call.kind.as_str() {
-                                            "shell" | "terminal" | "commandExecution" => IconName::Terminal,
-                                            "file" | "edit" | "fileChange" => IconName::File,
-                                            "search" | "web" => IconName::Search,
-                                            _ => IconName::Wrench,
-                                        };
-                                        let is_loading = matches!(
-                                            call.status.as_str(),
-                                            "pending" | "running" | "streaming" | "in_progress"
-                                        );
-                                        let preview = self
-                                            .patch_previews
-                                            .iter()
-                                            .find(|preview| preview.call_id == call.id);
-                                        let mono_font =
-                                            cx.theme().mono_font_family.clone();
-                                        let content = v_flex()
-                                            .w_full()
-                                            .min_w_0()
-                                            .gap_1()
-                                            .child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .justify_between()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_size(px(11.))
-                                                            .child(call.title.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(10.))
-                                                            .text_color(muted)
-                                                            .child(call.status.clone()),
-                                                    ),
-                                            )
-                                            .when_some(preview, |content, preview| {
-                                                content.child(
-                                                    v_flex()
-                                                        .debug_selector(|| {
-                                                            "agent-patch-preview".into()
-                                                        })
-                                                        .w_full()
-                                                        .min_w_0()
-                                                        .max_h(px(160.))
-                                                        .gap_1()
-                                                        .p_1()
-                                                        .overflow_y_scrollbar()
-                                                        .border_1()
-                                                        .border_color(border_color)
-                                                        .children(
-                                                            preview.files.iter().map(|file| {
-                                                                v_flex()
-                                                                    .w_full()
-                                                                    .min_w_0()
-                                                                    .gap_1()
-                                                                    .child(
-                                                                        div()
-                                                                            .truncate()
-                                                                            .text_size(px(10.))
-                                                                            .text_color(muted)
-                                                                            .child(file.path.clone()),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .w_full()
-                                                                            .min_w_0()
-                                                                            .font_family(mono_font.clone())
-                                                                            .text_size(px(10.))
-                                                                            .child(file.diff.clone()),
-                                                                    )
-                                                            }),
-                                                        )
-                                                        .when(preview.truncated, |container| {
-                                                            container.child(
-                                                                div()
-                                                                    .text_size(px(10.))
-                                                                    .text_color(muted)
-                                                                    .child("Preview clipped"),
-                                                            )
-                                                        }),
-                                                )
-                                            });
-                                        Marker::new()
-                                            .id(SharedString::from(format!(
-                                                "agent-tool-call-{index}"
-                                            )))
-                                            .role(gpui_kit::Role::Status)
-                                            .with_variant(MarkerVariant::Plain)
-                                            .loading(is_loading)
-                                            .with_loading_style(MarkerLoadingStyle::Shimmer)
-                                            .border_l_2()
-                                            .border_color(cx.theme().magenta)
-                                            .pl_2()
-                                            .icon(MarkerIcon::new().child(icon))
-                                            .content(MarkerContent::new().child(content))
-                                    },
-                                )),
-                        )
-                    })
                     .when_some(pending_user_input, |el, request| {
                         let is_mcp_form = request.request_id.starts_with("mcp-form-");
                         let is_mcp_url = request.request_id.starts_with("mcp-url-");
@@ -10093,12 +10198,9 @@ impl Render for SessionPanel {
                                 })),
                         )
                     })
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(muted)
-                            .child(self.checkpoint_status.clone()),
-                    )
+                    .when(!self.checkpoint_status.is_empty(), |el| el.child(
+                        div().text_size(px(10.)).text_color(muted).child(self.checkpoint_status.clone())
+                    ))
                     // Inline Plan / Work Items card inside the conversation
                     .when(managed_ahead && !self.work_items.is_empty(), |el| {
                         el.child(
@@ -12873,20 +12975,117 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn activity_stays_with_its_reply_across_turns(cx: &mut TestAppContext) {
+        use ahead_rpc::ahead::{AgentToolCall, AheadNotification};
+        cx.update(gpui_kit::component::init);
+        let workspace = tempfile::tempdir().expect("workspace");
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            SessionPanel::new(workspace.path().to_path_buf(), window, cx)
+        });
+        let proxy = crate::proxy_client::ProxyClient::new_for_test(
+            workspace.path().to_owned(),
+        );
+        seed_streaming_turn(&proxy);
+        let mut first = streaming_message();
+        for index in 0..100 {
+            proxy.route_ahead(AheadNotification::AgentToolCall {
+                session_id: first.session_id.clone(),
+                turn_id: first.turn_id.clone(),
+                call: AgentToolCall {
+                    id: index.to_string(),
+                    title: "file_search".into(),
+                    status: "completed".into(),
+                    kind: "search".into(),
+                },
+            });
+        }
+        first.status = "complete".into();
+        let second = ahead_rpc::ahead::ConversationMessage {
+            id: "second-message".into(),
+            turn_id: "second-turn".into(),
+            sequence: 81,
+            status: "streaming".into(),
+            ..first.clone()
+        };
+        for message in [&first, &second] {
+            proxy.route_ahead(AheadNotification::AgentTurnState {
+                session_id: message.session_id.clone(),
+                turn_id: message.turn_id.clone(),
+                message_id: message.id.clone(),
+                state: message.status.clone(),
+            });
+        }
+        proxy.route_ahead(AheadNotification::AgentToolCall {
+            session_id: second.session_id.clone(),
+            turn_id: second.turn_id.clone(),
+            call: AgentToolCall {
+                id: "0".into(),
+                title: "read_editor_buffer".into(),
+                status: "failed".into(),
+                kind: "file".into(),
+            },
+        });
+        assert_eq!(
+            proxy
+                .turn_activity(&first.session_id, &first.turn_id)
+                .expect("first turn")
+                .tool_calls
+                .len(),
+            100
+        );
+        assert_eq!(
+            proxy
+                .turn_activity(&second.session_id, &second.turn_id)
+                .expect("second turn")
+                .tool_calls
+                .len(),
+            1
+        );
+        panel.update(cx, |panel, cx| {
+            panel.proxy = Some(proxy);
+            panel.session_id = Some(first.session_id.clone());
+            panel.conversation = vec![first, second];
+            panel.sync_conversation_scroller(false, cx);
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| window.click("activity-streaming-message", cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.expanded_activity.contains("streaming-message"));
+            assert!(!panel.expanded_activity.contains("second-message"));
+        });
+        cx.update(|window, cx| window.click("activity-second-message", cx));
+        panel.read_with(cx, |panel, _| assert_eq!(panel.expanded_activity.len(), 2));
+    }
+
+    #[gpui_kit::test]
     fn agent_patch_progress_renders_under_its_tool_call(cx: &mut TestAppContext) {
         cx.update(gpui_kit::component::init);
         let workspace = tempfile::tempdir().expect("workspace");
         let (panel, cx) = cx.add_window_view(|window, cx| {
             SessionPanel::new(workspace.path().to_path_buf(), window, cx)
         });
-        panel.update(cx, |panel, _| {
-            panel.session_id = Some("session".into());
-            panel.tool_calls.push(ahead_rpc::ahead::AgentToolCall {
+        use gpui_kit::test::TestWindowExt;
+        let proxy = crate::proxy_client::ProxyClient::new_for_test(
+            workspace.path().to_owned(),
+        );
+        seed_streaming_turn(&proxy);
+        let message = streaming_message();
+        proxy.route_ahead(ahead_rpc::ahead::AheadNotification::AgentToolCall {
+            session_id: message.session_id.clone(),
+            turn_id: message.turn_id.clone(),
+            call: ahead_rpc::ahead::AgentToolCall {
                 id: "patch-1".into(),
                 title: "File changes".into(),
                 status: "in_progress".into(),
                 kind: "fileChange".into(),
-            });
+            },
+        });
+        panel.update(cx, |panel, cx| {
+            panel.proxy = Some(proxy);
+            panel.session_id = Some(message.session_id.clone());
+            panel.conversation.push(message);
+            panel.sync_conversation_scroller(false, cx);
             panel
                 .patch_previews
                 .push(ahead_rpc::ahead::AgentPatchPreview {
@@ -12900,7 +13099,13 @@ mod tests {
         });
 
         cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.debug_bounds("agent-patch-preview").is_none());
+        cx.update(|window, cx| window.click("activity-streaming-message", cx));
+        cx.update(|window, cx| window.render_frame(cx));
         assert!(cx.debug_bounds("agent-patch-preview").is_some());
+        cx.update(|window, cx| window.click("activity-streaming-message", cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.debug_bounds("agent-patch-preview").is_none());
     }
 
     #[gpui_kit::test]
@@ -13126,6 +13331,7 @@ mod tests {
             panic!("history request");
         };
         let stale_page = ahead_rpc::ahead::ConversationMessagePage {
+            activity: Default::default(),
             messages: proxy
                 .cached_conversation(&initial.session_id)
                 .expect("cached history"),
@@ -13217,7 +13423,12 @@ mod tests {
             "old history must not erase a newer delta"
         );
         assert!(
-            panel.read_with(cx, |panel, _| panel.plan_entries.is_empty()),
+            proxy
+                .turn_activity(&initial.session_id, &initial.turn_id)
+                .expect("live activity")
+                .plan
+                .as_deref()
+                .is_some_and(|entries| entries.is_empty()),
             "a durable snapshot cannot restore a cleared live plan"
         );
         assert!(!scroller.read_with(cx, |state, _| state.is_following_tail()));
@@ -13230,6 +13441,14 @@ mod tests {
         panel.update(cx, |panel, cx| panel.poll_stream(cx));
         cx.update(|window, cx| window.render_frame(cx));
         assert!(scroller.read_with(cx, |state, _| state.is_following_tail()));
+        cx.run_until_parked();
+        assert!(
+            rpc.rx().is_empty(),
+            "streaming deltas should not trigger another history read"
+        );
+        panel.update(cx, |panel, cx| {
+            panel.refresh_conversation(&proxy, &initial.session_id, cx)
+        });
         cx.run_until_parked();
         let ProxyRpc::Request(stale_id, _) =
             rpc.rx().try_recv().expect("second history request")
@@ -14149,6 +14368,83 @@ mod tests {
             );
             assert!(window.try_find("voice_input_btn").is_none());
         });
+    }
+
+    #[gpui_kit::test]
+    fn failed_voice_setup_releases_the_call_and_allows_retry(
+        cx: &mut TestAppContext,
+    ) {
+        use ahead_rpc::ahead::{AheadRequest, HarnessKind};
+        use ahead_rpc::proxy::{ProxyRequest, ProxyResponse, ProxyRpc};
+        use gpui_kit::test::TestWindowExt;
+
+        cx.update(gpui_kit::component::init);
+        let workspace = tempfile::tempdir().expect("empty workspace");
+        let proxy =
+            crate::proxy_client::ProxyClient::new_for_test(workspace.path().into());
+        let rpc = proxy.rpc_for_test();
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            SessionPanel::new(workspace.path().into(), window, cx)
+        });
+        panel.update(cx, |panel, _| {
+            panel.proxy = Some(proxy);
+            panel.session_id = Some("voice-session".into());
+            panel.harness_kind = HarnessKind::Ahead;
+        });
+
+        let responder = std::thread::spawn(move || {
+            for epoch in 1..=2 {
+                for starting in [true, false] {
+                    let request = rpc
+                        .rx()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("voice call request");
+                    let ProxyRpc::Request(
+                        id,
+                        ProxyRequest::AheadRequest { request },
+                    ) = request
+                    else {
+                        panic!("expected AHEAD request");
+                    };
+                    let response = match request {
+                        AheadRequest::StartVoiceCall { session_id } if starting => {
+                            serde_json::json!({
+                                "session_id": session_id,
+                                "voice_session_id": "voice",
+                                "call_id": format!("call-{epoch}"),
+                                "connection_epoch": epoch,
+                            })
+                        }
+                        AheadRequest::EndVoiceCall { lease } if !starting => {
+                            assert_eq!(lease.connection_epoch, epoch);
+                            serde_json::json!({"ended": true})
+                        }
+                        _ => panic!("expected voice start followed by release"),
+                    };
+                    rpc.handle_response(
+                        id,
+                        Ok(ProxyResponse::AheadResponse { response }),
+                    );
+                }
+            }
+        });
+        for _ in 0..2 {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.click("voice_call_btn", cx);
+            });
+            panel.update(cx, |panel, _| {
+                assert!(
+                    panel.voice_error.as_deref().is_some_and(
+                        |error| error.contains("Settings → Voice Calls")
+                    )
+                );
+                assert!(panel.voice_call.is_none());
+                assert!(panel.voice_call_lease.is_none());
+                assert!(!panel.voice.active && !panel.voice_ending);
+            });
+        }
+        responder.join().expect("voice lease responder");
     }
 
     #[gpui_kit::test]

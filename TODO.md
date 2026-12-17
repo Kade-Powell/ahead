@@ -12483,6 +12483,11 @@ It also passed four source-matched app regressions: directory launch,
       from this handoff.
 ## Terminal and agent-panel acceptance
 
+- [ ] Check PTY startup under repeated parallel load with the normal login shell
+      in `ahead-app/src/app_lifecycle_tests.rs` and `ahead-app/src/terminal_panel.rs`.
+      The event-driven tests passed with a disposable home and two test threads.
+      Measure child launch separately from command output if startup markers
+      time out again.
 - [ ] Verify the new Zed-style terminal-tab rename flow and finish native
       resize/reflow and close/quit acceptance. Allow selected terminal output
       to attach to the AHEAD agent panel as context.
@@ -16552,6 +16557,14 @@ It also passed four source-matched app regressions: directory launch,
       provider-backed ACP gates remain open.
 ## Editor
 
+- [ ] Measure native input-to-paint and scroll latency in `ahead-app/src/code_panel.rs`
+      and `ahead-app/src/explorer_panel.rs` with a large Markdown file, a large
+      untracked buffer, cold and cached folder expansion, and a streaming turn.
+      Track idle CPU and retained memory after repeated tab closes. Keep the
+      [editor audit](docs/development/editor-performance-audit.md) delta and
+      Quick Open ranking timings separate from frame timings. Measure from
+      opening the picker to the first recent file and from typing to the
+      first updated list in `ahead-app/src/quick_open.rs` on a large workspace.
 - [ ] Verify the refreshed `icons/ahead_logo.svg` and Green Serenity themes in
       a freshly rebuilt app: title bar, status bar, thread badges, editor and
       terminal colors, light/dark switching, and the macOS Dock icon set in

@@ -766,6 +766,28 @@ impl SessionStore {
                     FOREIGN KEY (session_id) REFERENCES sessions(id)
                 );
 
+                CREATE TABLE IF NOT EXISTS turn_activity (
+                    session_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL,
+                    activity_json TEXT NOT NULL,
+                    PRIMARY KEY (session_id, turn_id),
+                    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE TRIGGER IF NOT EXISTS retain_turn_activity
+                BEFORE UPDATE OF state_json ON harness_runtime_state
+                WHEN json_extract(OLD.state_json, '$.turn_id') IS NOT NULL
+                 AND json_extract(OLD.state_json, '$.turn_id') IS NOT json_extract(NEW.state_json, '$.turn_id')
+                 AND (json_array_length(OLD.state_json, '$.tool_calls') > 0
+                      OR json_array_length(OLD.state_json, '$.plan') > 0)
+                BEGIN
+                    INSERT INTO turn_activity (session_id, turn_id, activity_json)
+                    VALUES (OLD.session_id, json_extract(OLD.state_json, '$.turn_id'),
+                            json_object('tool_calls', json_extract(OLD.state_json, '$.tool_calls'),
+                                        'plan', json_extract(OLD.state_json, '$.plan')))
+                    ON CONFLICT(session_id, turn_id) DO UPDATE SET activity_json = excluded.activity_json;
+                END;
+
                 CREATE TABLE IF NOT EXISTS harness_bindings (
                     session_id TEXT PRIMARY KEY,
                     acp_session_id TEXT NOT NULL,
@@ -890,6 +912,39 @@ impl SessionStore {
                 CREATE INDEX IF NOT EXISTS idx_agent_spawn_edges_parent ON agent_spawn_edges(parent_thread_id, status, child_thread_id);
                 "
             ).await?;
+            // Older workspaces required a redundant mode on every insert.
+            // Task intent now determines the mode. Upgrade both schema variants
+            // under the same writer lock as first-time setup.
+            let (has_mode, has_objective) = {
+                let mut rows = transaction.query(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'mode'),
+                            EXISTS(SELECT 1 FROM pragma_table_info('session_tasks') WHERE name = 'objective')",
+                    (),
+                ).await?;
+                let row = rows.next().await?.context("reading session schema")?;
+                (row.get::<i64>(0)? != 0, row.get::<i64>(1)? != 0)
+            };
+            if has_mode {
+                // Some sessions predate tasks entirely. Only an explicit assist
+                // mode should restore write-capable assistance.
+                transaction.execute(
+                    "INSERT INTO session_tasks (id, session_id, intent, work_kind, title, created_at)
+                     SELECT 'legacy-' || s.id, s.id,
+                            CASE s.mode WHEN 'assist' THEN 'assistance' ELSE 'teaching' END,
+                            s.work_kind, s.title, s.created_at
+                     FROM sessions s
+                     WHERE NOT EXISTS (SELECT 1 FROM session_tasks t WHERE t.session_id = s.id)",
+                    (),
+                ).await?;
+                transaction.execute("ALTER TABLE sessions DROP COLUMN mode", ()).await?;
+            }
+            if !has_objective {
+                transaction.execute(
+                    "ALTER TABLE session_tasks ADD COLUMN objective TEXT NOT NULL DEFAULT ''",
+                    (),
+                ).await?;
+            }
+
             // Database triggers also cover writes from another editor process.
             for table in ["work_items", "work_item_events", "conversation_summaries", "conversation_messages", "harness_runtime_state"] {
                 for (operation, references) in [
@@ -1390,6 +1445,7 @@ impl SessionStore {
                     "DELETE FROM anchors WHERE session_id = ?1",
                     "DELETE FROM conversation_summaries WHERE session_id = ?1",
                     "DELETE FROM conversation_messages WHERE session_id = ?1",
+                    "DELETE FROM turn_activity WHERE session_id = ?1",
                     "DELETE FROM harness_runtime_state WHERE session_id = ?1",
                     "DELETE FROM prediction_context_versions WHERE session_id = ?1",
                     "DELETE FROM harness_bindings WHERE session_id = ?1",
@@ -4503,8 +4559,11 @@ impl SessionStore {
                                 message.content, message.status, message.created_at,
                                 json_extract(timing.payload_json, '$.timing.call_id'),
                                 json_extract(timing.payload_json, '$.timing.start_ms'),
-                                json_extract(timing.payload_json, '$.timing.end_ms')
+                                json_extract(timing.payload_json, '$.timing.end_ms'), activity.activity_json
                          FROM conversation_messages AS message
+                         LEFT JOIN turn_activity AS activity
+                           ON message.role = 'agent' AND activity.session_id = message.session_id
+                          AND activity.turn_id = message.turn_id
                          LEFT JOIN session_events AS timing
                            ON timing.id = 'voice-transcript-timing-' || message.id
                           AND timing.event_type = 'voice_transcript_timing'
@@ -4527,8 +4586,11 @@ impl SessionStore {
                                 message.content, message.status, message.created_at,
                                 json_extract(timing.payload_json, '$.timing.call_id'),
                                 json_extract(timing.payload_json, '$.timing.start_ms'),
-                                json_extract(timing.payload_json, '$.timing.end_ms')
+                                json_extract(timing.payload_json, '$.timing.end_ms'), activity.activity_json
                          FROM conversation_messages AS message
+                         LEFT JOIN turn_activity AS activity
+                           ON message.role = 'agent' AND activity.session_id = message.session_id
+                          AND activity.turn_id = message.turn_id
                          LEFT JOIN session_events AS timing
                            ON timing.id = 'voice-transcript-timing-' || message.id
                           AND timing.event_type = 'voice_transcript_timing'
@@ -4539,12 +4601,16 @@ impl SessionStore {
                     .await?
             };
             let mut messages = Vec::new();
+            let mut activity = HashMap::new();
             while let Some(row) = rows.next().await? {
                 let voice_timing = voice_transcript_timing_from_columns(
                     row.get(9)?,
                     row.get(10)?,
                     row.get(11)?,
                 )?;
+                if messages.len() < limit && let Some(json) = row.get::<Option<String>>(12)? {
+                    activity.insert(row.get::<String>(2)?, serde_json::from_str(&json)?);
+                }
                 messages.push(ConversationMessage {
                     id: row.get(0)?,
                     session_id: row.get(1)?,
@@ -4565,6 +4631,7 @@ impl SessionStore {
             messages.reverse();
             Ok::<ConversationMessagePage, anyhow::Error>(ConversationMessagePage {
                 messages,
+                activity,
                 has_older,
             })
         })
@@ -5251,13 +5318,60 @@ mod tests {
             warnings: vec!["Code Mode host unavailable".to_string()],
         };
         store.set_agent_runtime_state(&session.session.id, &expected)?;
+        for (sequence, role, turn_id) in [
+            (1, "human", "turn-state-1"),
+            (2, "agent", "turn-state-1"),
+            (3, "agent", "turn-state-2"),
+        ] {
+            store.upsert_message(&ConversationMessage {
+                id: sequence.to_string(),
+                session_id: session.session.id.clone(),
+                turn_id: turn_id.into(),
+                sequence,
+                role: role.into(),
+                actor_id: role.into(),
+                content: "Test".into(),
+                status: "complete".into(),
+                created_at: "2026-09-24T00:00:00Z".into(),
+                voice_timing: None,
+            })?;
+        }
         drop(store);
 
         let reopened = SessionStore::open(&database_path)?;
         assert_eq!(
             reopened.get_agent_runtime_state(&session.session.id)?,
-            Some(expected)
+            Some(expected.clone())
         );
+        reopened.set_agent_runtime_state(
+            &session.session.id,
+            &AgentRuntimeState {
+                turn_id: Some("turn-state-2".into()),
+                ..Default::default()
+            },
+        )?;
+        drop(reopened);
+
+        let reopened = SessionStore::open(&database_path)?;
+        let page_before = |sequence: i64| {
+            reopened.list_messages_page(
+                &session.session.id,
+                Some(ConversationMessageCursor {
+                    sequence,
+                    message_id: sequence.to_string(),
+                }),
+                1,
+            )
+        };
+        assert!(page_before(4)?.activity.is_empty());
+        let older = page_before(3)?;
+        let activity = older
+            .activity
+            .get("turn-state-1")
+            .context("missing turn history")?;
+        assert_eq!(activity.tool_calls, expected.tool_calls);
+        assert_eq!(activity.plan, Some(expected.plan));
+        assert!(page_before(2)?.activity.is_empty());
         Ok(())
     }
 
@@ -8652,11 +8766,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_turso_session_store_crud() -> Result<()> {
-        let mut store = SessionStore::in_memory()?;
-
-        let view = SessionView {
+    fn stored_session_fixture() -> SessionView {
+        SessionView {
             session: WorkSession {
                 id: "sess-turso-1".into(),
                 project_id: "proj-alpha".into(),
@@ -8710,7 +8821,73 @@ mod tests {
                 },
                 role: SessionRole::Owner,
             }],
-        };
+        }
+    }
+
+    #[test]
+    fn session_storage_upgrades_legacy_workspaces_and_accepts_new_sessions()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for missing_objective in [true, false] {
+            let path = directory
+                .path()
+                .join(format!("legacy-{missing_objective}.db"));
+            let mut store = SessionStore::open(&path)?;
+            let mut old = stored_session_fixture();
+            store.insert_session(&old)?;
+            let mut before_tasks = stored_session_fixture();
+            before_tasks.session.id = "before-tasks".into();
+            before_tasks.task.session_id = before_tasks.session.id.clone();
+            before_tasks.task.id = "legacy-before-tasks".into();
+            before_tasks.task.intent = TaskIntent::Teaching;
+            before_tasks.task.objective.clear();
+            store.insert_session(&before_tasks)?;
+            store.block_on(store.conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 DELETE FROM session_tasks WHERE session_id = 'before-tasks';
+                 CREATE TABLE legacy_sessions (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, worktree_id TEXT NOT NULL,
+                    work_kind TEXT NOT NULL, mode TEXT NOT NULL, title TEXT NOT NULL,
+                    owner_id TEXT NOT NULL, lifecycle_json TEXT NOT NULL, policy_json TEXT NOT NULL,
+                    revision INTEGER NOT NULL, created_at TEXT NOT NULL
+                 );
+                 INSERT INTO legacy_sessions
+                    SELECT id, project_id, worktree_id, work_kind, 'assist', title, owner_id,
+                           lifecycle_json, policy_json, revision, created_at FROM sessions;
+                 UPDATE legacy_sessions SET mode = 'learn' WHERE id = 'before-tasks';
+                 DROP TABLE sessions;
+                 ALTER TABLE legacy_sessions RENAME TO sessions;
+                 PRAGMA foreign_keys = ON;",
+            ))?;
+            if missing_objective {
+                store.block_on(store.conn.execute_batch(
+                    "ALTER TABLE session_tasks DROP COLUMN objective;",
+                ))?;
+                old.task.objective.clear();
+            }
+            drop(store);
+
+            let mut upgraded = SessionStore::open(&path)?;
+            assert_eq!(upgraded.get_session(&old.session.id)?, Some(old.clone()));
+            let mut new = stored_session_fixture();
+            new.session.id = "new-session".into();
+            new.task.session_id = new.session.id.clone();
+            new.task.id = "new-task".into();
+            upgraded.insert_session(&new)?;
+            drop(upgraded);
+
+            let reopened = SessionStore::open(&path)?;
+            assert_eq!(reopened.get_session("before-tasks")?, Some(before_tasks));
+            assert_eq!(reopened.get_session(&new.session.id)?, Some(new));
+            assert_eq!(reopened.get_session(&old.session.id)?, Some(old));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_turso_session_store_crud() -> Result<()> {
+        let mut store = SessionStore::in_memory()?;
+        let view = stored_session_fixture();
 
         // Insert
         store.insert_session(&view)?;

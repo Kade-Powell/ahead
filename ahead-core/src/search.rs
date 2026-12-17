@@ -1036,6 +1036,51 @@ pub fn workspace_paths(workspace: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         .map(|entry| entry.into_path())
 }
 
+/// Find recent files in a sorted WorkspaceFileIndex snapshot, active file first.
+pub fn recent_path_matches(
+    workspace: &Path,
+    paths: &[PathBuf],
+    recent_files: &[PathBuf],
+    active_file: Option<&Path>,
+    max_results: usize,
+) -> Vec<RankedPathMatch> {
+    let mut seen = HashSet::new();
+    active_file
+        .into_iter()
+        .chain(recent_files.iter().map(PathBuf::as_path))
+        .filter_map(|candidate| {
+            if !seen.insert(candidate) {
+                return None;
+            }
+            let index = paths
+                .binary_search_by(|path| path.as_path().cmp(candidate))
+                .ok()?;
+            let path = paths.get(index)?;
+            let relative = path.strip_prefix(workspace).ok()?;
+            let mut relative_path = String::new();
+            write_picker_path(relative, &mut relative_path);
+            Some(RankedPathMatch {
+                path: path.clone(),
+                relative_path,
+                score: 0.0,
+                positions: Vec::new(),
+                distance_to_relative_directory: 0,
+            })
+        })
+        .take(max_results)
+        .collect()
+}
+
+fn write_picker_path(relative: &Path, output: &mut String) {
+    output.clear();
+    for component in relative.components() {
+        if !output.is_empty() {
+            output.push('/');
+        }
+        output.push_str(&component.as_os_str().to_string_lossy());
+    }
+}
+
 /// Fuzzy-rank one worktree snapshot for Quick Open. This follows Zed's
 /// `fuzzy_nucleo::match_path_sets` scoring while leaving indexing and opening
 /// with the editor. Candidate paths must be absolute paths under `workspace`;
@@ -1050,7 +1095,8 @@ pub fn rank_file_paths<I, F>(
     mut should_continue: F,
 ) -> Result<Vec<RankedPathMatch>, FileSearchError>
 where
-    I: IntoIterator<Item = PathBuf>,
+    I: IntoIterator,
+    I::Item: AsRef<Path>,
     F: FnMut() -> bool,
 {
     let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1073,24 +1119,23 @@ where
     let mut config = Config::DEFAULT;
     config.set_match_paths();
     let mut matcher = FuzzyMatcher::new(config);
-    let mut results = Vec::new();
+    let mut results: Vec<RankedPathMatch> = Vec::new();
     let result_buffer_limit = max_results.saturating_mul(4).max(128);
     let mut candidate_chars = Vec::new();
     let mut matched_chars = Vec::new();
     let mut path_chars = Vec::new();
+    let mut relative_path = String::new();
+    let mut cutoff = None;
 
     for path in paths {
         if !should_continue() {
             return Err(FileSearchError::Cancelled);
         }
+        let path = path.as_ref();
         let Ok(relative) = path.strip_prefix(workspace) else {
             continue;
         };
-        let relative_path = relative
-            .components()
-            .map(|component| component.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
+        write_picker_path(relative, &mut relative_path);
         matched_chars.clear();
         let haystack = Utf32Str::new(&relative_path, &mut candidate_chars);
         let Some(raw_score) =
@@ -1114,9 +1159,22 @@ where
             - relative_path.len() as f64 * 0.01;
         let distance_to_relative_directory = relative_to
             .map_or(usize::MAX, |directory| path_distance(relative, directory));
+        // Between trims the retained prefix stays sorted. A candidate that
+        // cannot beat its last entry cannot enter the final stable top set.
+        if let Some(last) = cutoff.and_then(|index: usize| results.get(index))
+            && !compare_path_rank(
+                score,
+                distance_to_relative_directory,
+                &relative_path,
+                last,
+            )
+            .is_lt()
+        {
+            continue;
+        }
         results.push(RankedPathMatch {
-            path,
-            relative_path,
+            path: path.to_owned(),
+            relative_path: relative_path.clone(),
             score,
             positions: matched_chars
                 .iter()
@@ -1127,6 +1185,7 @@ where
         if results.len() >= result_buffer_limit {
             sort_ranked_path_matches(&mut results);
             results.truncate(max_results);
+            cutoff = Some(max_results - 1);
         }
     }
 
@@ -1135,16 +1194,27 @@ where
     Ok(results)
 }
 
+fn compare_path_rank(
+    score: f64,
+    distance: usize,
+    path: &str,
+    right: &RankedPathMatch,
+) -> std::cmp::Ordering {
+    right
+        .score
+        .total_cmp(&score)
+        .then_with(|| distance.cmp(&right.distance_to_relative_directory))
+        .then_with(|| path.cmp(&right.relative_path))
+}
+
 fn sort_ranked_path_matches(results: &mut [RankedPathMatch]) {
     results.sort_by(|left, right| {
-        right
-            .score
-            .total_cmp(&left.score)
-            .then_with(|| {
-                left.distance_to_relative_directory
-                    .cmp(&right.distance_to_relative_directory)
-            })
-            .then_with(|| left.relative_path.cmp(&right.relative_path))
+        compare_path_rank(
+            left.score,
+            left.distance_to_relative_directory,
+            &left.relative_path,
+            right,
+        )
     });
 }
 
@@ -3881,6 +3951,60 @@ mod tests {
                 .iter()
                 .all(|position| *position < matched.relative_path.chars().count())
         }));
+    }
+
+    #[test]
+    fn quick_open_recent_files_skip_missing_and_duplicate_paths_before_limiting() {
+        let root = Path::new("/workspace");
+        let paths = ["a.rs", "b.rs", "c.rs", "src/é.rs"].map(|name| root.join(name));
+        let recent = ["missing", "b.rs", "b.rs", "src/é.rs", "a.rs"]
+            .map(|name| root.join(name));
+        let results =
+            recent_path_matches(root, &paths, &recent, Some(&root.join("b.rs")), 2);
+        assert_eq!(
+            results
+                .iter()
+                .map(|item| item.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            ["b.rs", "src/é.rs"]
+        );
+        assert!(recent_path_matches(root, &paths, &recent, None, 0).is_empty());
+    }
+
+    #[test]
+    fn quick_open_trimming_preserves_full_ranking_and_unicode_highlights() {
+        let root = Path::new("/workspace");
+        let mut paths: Vec<_> = (0..800)
+            .rev()
+            .map(|index| {
+                let stem = if index % 2 == 0 {
+                    "CaféPanel"
+                } else {
+                    "cafePanel"
+                };
+                root.join(format!("src/group_{}/{stem}_{index}.rs", index % 7))
+            })
+            .collect();
+        paths.push(root.join("src/group_1/CP.rs"));
+        paths.push(PathBuf::from("/other/CP.rs"));
+        for query in ["CP", "rs", "src panel", "café"] {
+            let rank = |limit| {
+                rank_file_paths(
+                    root,
+                    &paths,
+                    query,
+                    Some(Path::new("src/group_1")),
+                    limit,
+                    || true,
+                )
+                .expect("rank files")
+            };
+            let all = rank(paths.len());
+            assert!(all.len() > 160);
+            for limit in [1, 5, 40] {
+                assert_eq!(rank(limit), &all[..limit]);
+            }
+        }
     }
 
     #[test]

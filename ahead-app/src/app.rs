@@ -1324,6 +1324,7 @@ pub struct Shell {
     system_speech_process: SystemSpeechProcess,
     system_speech_active: Arc<AtomicBool>,
     _shortcut_interceptor: Option<Subscription>,
+    _metadata_task: Option<Task<()>>,
     status_message: String,
     pending_comment: Option<(String, u32)>,
 }
@@ -1428,12 +1429,13 @@ impl Shell {
                 }
             });
         });
+        let mut metadata_task = None;
         if let Some(proxy) = session.read(cx).proxy.as_ref() {
             let updates = proxy.subscribe_diagnostics();
             let diagnostic_proxy = proxy.clone();
             let activity = activity.clone();
             let mut git_generation = diagnostic_proxy.git_generation();
-            cx.spawn(async move |shell, cx| {
+            metadata_task = Some(cx.spawn(async move |shell, cx| {
                 while updates.recv().await.is_ok() {
                     let current_generation = diagnostic_proxy.git_generation();
                     if current_generation != git_generation {
@@ -1446,15 +1448,16 @@ impl Shell {
                         break;
                     }
                 }
-            })
-            .detach();
+            }));
             if let Some(requests) = proxy.subscribe_core_requests() {
-                let request_proxy = proxy.clone();
+                // The proxy owns the sender. Holding it while waiting on the
+                // receiver would keep a closed window's proxy alive indefinitely.
+                let request_proxy = Arc::downgrade(proxy);
                 cx.spawn(async move |shell, cx| {
                     while let Ok(event) = requests.recv().await {
                         let request_id = event.request_id;
-                        let failure_proxy = request_proxy.clone();
-                        let proxy = request_proxy.clone();
+                        let Some(proxy) = request_proxy.upgrade() else { break; };
+                        let failure_proxy = proxy.clone();
                         let request = event.request.clone();
                         if shell
                             .update_in(cx, |shell, window, cx| match event.request {
@@ -1549,6 +1552,7 @@ impl Shell {
             system_speech_process,
             system_speech_active,
             _shortcut_interceptor: None,
+            _metadata_task: metadata_task,
             status_message: String::new(),
             pending_comment: None,
         }
@@ -1617,9 +1621,6 @@ impl Shell {
             code.update(cx, |code, cx| code.show_code_comment_line(*line, cx));
             self.pending_comment = None;
         }
-        self.problems.update(cx, |problems, _| {
-            problems.code = code;
-        });
     }
 
     fn code_panel_added_to_group(
@@ -4756,9 +4757,9 @@ impl Shell {
         let text_editor = active_editor && self.code.read(cx).is_text_available();
         let language_editor = text_editor
             && self.code.read_with(cx, |code, _| {
-                code.proxy.as_ref().is_some_and(|proxy| {
-                    proxy.lsp_servers().iter().any(|server| server.is_ready())
-                })
+                code.proxy
+                    .as_ref()
+                    .is_some_and(|proxy| proxy.lsp_readiness().any_ready)
             });
         let debug_proxy = self.debug_bar.read(cx).proxy.clone();
         let debug = debug_proxy.debug();
@@ -4942,7 +4943,7 @@ impl Render for Shell {
             .read(cx)
             .proxy
             .as_ref()
-            .map(|proxy| proxy.diff().branch)
+            .map(|proxy| proxy.branch())
             .filter(|branch| !branch.is_empty())
             .unwrap_or_else(|| "No branch".to_string());
         let has_branch = branch != "No branch";
@@ -4985,17 +4986,15 @@ impl Render for Shell {
                 })
                 .unwrap_or_else(|| "No active session".to_string())
         });
-        let lsp_servers = self.code.read_with(cx, |code, _| {
+        let readiness = self.code.read_with(cx, |code, _| {
             code.proxy
                 .as_ref()
-                .map(|proxy| proxy.lsp_servers())
+                .map(|proxy| proxy.lsp_readiness())
                 .unwrap_or_default()
         });
-        let (lsp_color, lsp_state) = if lsp_servers.is_empty() {
-            (cx.theme().warning, "starting")
-        } else if lsp_servers.iter().any(|server| server.is_error()) {
+        let (lsp_color, lsp_state) = if readiness.has_errors {
             (cx.theme().danger, "error")
-        } else if lsp_servers.iter().all(|server| server.is_ready()) {
+        } else if readiness.all_ready {
             (cx.theme().success, "ready")
         } else {
             (cx.theme().warning, "starting")
@@ -5199,23 +5198,13 @@ impl Render for Shell {
                                     Button::new("problems_btn")
                                         .icon(IconName::ShieldCheck)
                                         .tooltip({
-                                        let n = self.code.read_with(cx, |code, _| code.diagnostics.len());
+                                        let n = self.problems.read(cx).count();
                                         format!("Problems: {n} problem{} ({})", if n == 1 { "" } else { "s" }, shortcut_hint("⌘⇧M", "Ctrl+Shift+M"))
                                     }),
                                     self.open_center_panels.contains(&CenterPanel::Problems),
                                 )
                                     .on_click(cx.listener(|this: &mut Self, _, window, cx| {
                                         this.open_center_panel(CenterPanel::Problems, window, cx);
-                                        let first = this.code.read_with(cx, |code, _| code.diagnostics.first().cloned());
-                                        let code_focus = this.code.read_with(cx, |code, _| code.focus.clone());
-                                        if let Some(d) = first {
-                                            this.code.update(cx, |code, cx| {
-                                                code.active_line = d.line;
-                                                code.status = format!("Ln {}: {}", d.line, d.message).into();
-                                                cx.notify();
-                                            });
-                                            window.focus(&code_focus, cx);
-                                        }
                                     }))
                             )
                             .child(
@@ -5995,7 +5984,7 @@ pub fn launch() {
                             cx,
                         )
                     });
-                    let problems = cx.new(|cx| ProblemsPanel::new(code.clone(), cx));
+                    let problems = cx.new(|cx| ProblemsPanel::new(proxy.clone(), explorer_id, cx));
                     let help = cx.new(crate::help_panel::HelpPanel::new);
                     let language_servers = cx.new(|cx| {
                         LanguageServersPanel::new(

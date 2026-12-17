@@ -24,7 +24,7 @@ use gpui_kit::component::dock::{
 use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle};
 use gpui_kit::component::input::{
     Copy as CopyAction, Cut as CutAction, Editor, EditorState, Enter, Escape,
-    IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp,
+    IndentInline, Input, InputEditsEvent, InputEvent, InputState, MoveDown, MoveUp,
     Paste as PasteAction, Rope, RopeExt, SelectAll, TabSize, TextDecoration,
     TextDecorationCollection, Textarea, TextareaState,
 };
@@ -49,7 +49,7 @@ use crate::lsp_snippet::{
     self, Session as SnippetSession, Tabstop as SnippetTabstop,
 };
 use crate::proxy_client::{
-    LspCodeAction, LspCompletion, LspCompletionBatch, ProxyClient,
+    EditorEdit, LspCodeAction, LspCompletion, LspCompletionBatch, ProxyClient,
     WorkspaceFileEvent,
 };
 use ahead_rpc::source_control::{BlameHunk, DiffHunk, DiffHunkKind, GitFileState};
@@ -358,13 +358,6 @@ fn extension_syntax_trace_enabled() -> bool {
     std::env::var("AHEAD_EXTENSION_SYNTAX_TRACE").is_ok_and(|value| value == "1")
 }
 
-#[derive(Clone, Debug)]
-pub struct DiagnosticItem {
-    pub line: u32,
-    pub message: String,
-    pub is_error: bool,
-}
-
 fn editor_diagnostic(
     diagnostic: &lsp_types::Diagnostic,
 ) -> gpui_base::input::Diagnostic {
@@ -522,57 +515,54 @@ struct GitDiffPreview {
     inserted_rows: usize,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct GutterDiffMarkers {
-    hunk_geometry: Vec<(u32, u32, DiffHunkKind)>,
+    changed: Vec<(u32, u32, DiffHunkKind)>,
+    deletions: Vec<u32>,
     line_count: usize,
-    hunk_lines: std::collections::HashMap<u32, (u32, DiffHunkKind)>,
-    deleted_lines: std::collections::HashSet<u32>,
 }
 
 impl GutterDiffMarkers {
     fn update(&mut self, hunks: &[DiffHunk], line_count: usize) -> bool {
-        let geometry = hunks
-            .iter()
-            .map(|hunk| (hunk.start, hunk.len, hunk.kind))
-            .collect::<Vec<_>>();
-        if self.line_count == line_count && self.hunk_geometry == geometry {
+        // The proxy emits disjoint, ordered zero-context Git hunks. A new
+        // untracked file can be one hunk spanning hundreds of thousands of lines.
+        let mut markers = Self {
+            line_count,
+            ..Self::default()
+        };
+        for hunk in hunks {
+            if hunk.kind == DiffHunkKind::Deleted {
+                markers.deletions.push(hunk.start);
+            } else {
+                markers.changed.push((hunk.start, hunk.len, hunk.kind));
+            }
+        }
+        if *self == markers {
             return false;
         }
-
-        self.hunk_geometry = geometry;
-        self.line_count = line_count;
-        self.rebuild_lines();
+        *self = markers;
         true
     }
 
     fn update_line_count(&mut self, line_count: usize) -> bool {
-        if self.line_count == line_count {
-            return false;
-        }
-        self.line_count = line_count;
-        self.rebuild_lines();
-        true
+        std::mem::replace(&mut self.line_count, line_count) != line_count
     }
 
-    fn rebuild_lines(&mut self) {
-        self.hunk_lines = self
-            .hunk_geometry
-            .iter()
-            .filter(|(_, _, kind)| !matches!(kind, DiffHunkKind::Deleted))
-            .flat_map(|(start, len, kind)| {
-                let end = start.saturating_add(*len);
-                (*start..end).map(|line| (line, (*start, *kind)))
-            })
-            .collect();
-        self.deleted_lines = self
-            .hunk_geometry
-            .iter()
-            .filter(|(_, _, kind)| matches!(kind, DiffHunkKind::Deleted))
-            .map(|(start, _, _)| {
-                (*start).min(u32::try_from(self.line_count).unwrap_or(u32::MAX))
-            })
-            .collect();
+    fn hunk_at(&self, line: u32) -> Option<(u32, DiffHunkKind)> {
+        let index = self.changed.partition_point(|&(start, _, _)| start <= line);
+        let &(start, len, kind) = self.changed.get(index.checked_sub(1)?)?;
+        (line - start < len).then_some((start, kind))
+    }
+
+    fn deletion_at(&self, line: u32) -> bool {
+        // A deletion past the end of a shortened document sits on its last row.
+        match (line as usize).cmp(&self.line_count) {
+            std::cmp::Ordering::Less => self.deletions.binary_search(&line).is_ok(),
+            std::cmp::Ordering::Equal => {
+                self.deletions.last().is_some_and(|last| *last >= line)
+            }
+            std::cmp::Ordering::Greater => false,
+        }
     }
 }
 
@@ -785,6 +775,8 @@ pub struct CodePanel {
     pub saved_rev: usize,
     pub dirty_rev: usize,
     saved_text: Rope,
+    input_snapshot: Option<Rope>,
+    pending_input_edit: Option<EditorEdit>,
     save_request_id: u64,
     saved_request_id: u64,
     recovery_id: String,
@@ -821,8 +813,7 @@ pub struct CodePanel {
     /// requested. Lets edits narrow the ghost (Zed-style interpolation)
     /// instead of always dismissing it.
     pub ghost_offset: Option<usize>,
-    pub diagnostics: Vec<DiagnosticItem>,
-    applied_lsp_diagnostics: Option<Vec<lsp_types::Diagnostic>>,
+    applied_lsp_diagnostics: Option<Arc<[lsp_types::Diagnostic]>>,
     pub proxy: Option<Arc<ProxyClient>>,
     diagnostic_task: Option<Task<()>>,
     prediction_context_task: Option<Task<()>>,
@@ -861,6 +852,7 @@ pub struct CodePanel {
     hover_chord_deadline: Option<Instant>,
     pub is_preview: bool,
     show_markdown_preview: bool,
+    markdown_preview: Option<MarkdownPreview>,
     git_state: GitFileState,
     git_gutter_markers: GutterDiffMarkers,
     merge_conflicts: Vec<MergeConflict>,
@@ -880,6 +872,7 @@ pub struct CodePanel {
     completion_request_id: u64,
     completion_server_warm: bool,
     pending_proxy_completion_request: Option<usize>,
+    completion_origin: Option<lsp_types::Position>,
     format_request_id: u64,
     suppress_completion_for_next_edit: bool,
     preserve_code_action_request_for_next_edit: bool,
@@ -903,6 +896,8 @@ impl CodePanel {
             Err(error) => (String::new(), Some(error)),
         };
 
+        // Check contiguous input before walking every rope line for markers.
+        let has_conflict_marker = text.contains("<<<<<<< ");
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .language(editor_language(path))
@@ -950,6 +945,29 @@ impl CodePanel {
         let editor_for_observer = editor.clone();
         cx.observe(&editor_for_observer, |this, _, cx| {
             let cursor_position = this.cursor_position(cx);
+            if this
+                .completion_origin
+                .is_some_and(|origin| origin != cursor_position)
+            {
+                // A Change from the same edit may still be queued. Give it a
+                // chance to refilter and move the menu to the new caret.
+                let panel = cx.weak_entity();
+                let request = this.completion_request_id;
+                cx.defer(move |cx| {
+                    if let Some(panel) = panel.upgrade() {
+                        panel.update(cx, |panel, cx| {
+                            if panel.completion_request_id == request
+                                && panel.completion_origin.is_some_and(|origin| {
+                                    origin != panel.cursor_position(cx)
+                                })
+                            {
+                                panel.dismiss_completions();
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            }
             if this.pending_inline.as_ref().is_some_and(|(selection, _)| {
                 selection != &this.editor.read(cx).selected_range()
             }) {
@@ -997,13 +1015,34 @@ impl CodePanel {
         })
         .detach();
 
+        // GPUI emits the immutable edits immediately before Change. Only a
+        // single replacement can be forwarded without coalescing a batch.
+        cx.subscribe(&editor, |this: &mut Self, _, event: &InputEditsEvent, _| {
+            this.pending_input_edit =
+                match (this.input_snapshot.take(), event.edits()) {
+                    (Some(before), [(edit, after)]) => Some(EditorEdit {
+                        before,
+                        after: after.clone(),
+                        start: edit.start_byte,
+                        old_end: edit.old_end_byte,
+                        new_end: edit.new_end_byte,
+                    }),
+                    _ => None,
+                };
+            this.input_snapshot =
+                event.edits().last().map(|(_, after)| after.clone());
+        })
+        .detach();
         cx.subscribe(
             &editor,
             |this: &mut Self, _state, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Blur) {
                     this.cancel_pending_on_type_formatting();
+                    this.dismiss_completions();
+                    cx.notify();
                 }
                 if matches!(event, InputEvent::Change) && this.is_text_available() {
+                    let edit = this.pending_input_edit.take();
                     if let Some((_, sender)) =
                         this.pending_on_type_format_trigger.take()
                         && let Err(error) = sender.try_send(true)
@@ -1076,15 +1115,12 @@ impl CodePanel {
                                     &rope_completion_query(&text, caret),
                                 )
                         });
-                    let reuse_completion_cache = matching_cache
-                        .is_some_and(|cache| !cache.batch.is_incomplete);
+                    let keep_menu = matching_cache.is_some();
                     let retrigger = matching_cache
                         .is_some_and(|cache| cache.batch.is_incomplete);
-                    if !reuse_completion_cache {
-                        this.completion_cache = None;
-                    }
                     this.invalidate_editor_requests();
-                    if !reuse_completion_cache {
+                    if !keep_menu {
+                        this.completion_cache = None;
                         this.show_completions = false;
                         this.completion_context = None;
                     }
@@ -1111,8 +1147,11 @@ impl CodePanel {
                                     character.is_alphanumeric()
                                         || matches!(character, '_' | ':' | '.')
                                 });
-                            proxy
-                                .update_editor_rope(this.proxy_path(), text.clone());
+                            proxy.update_editor_change(
+                                this.proxy_path(),
+                                text.clone(),
+                                edit.as_ref(),
+                            );
                             if should_complete && !suppress_completion {
                                 let context =
                                     typed_completion_context(previous, retrigger);
@@ -1169,7 +1208,11 @@ impl CodePanel {
             state.create_decorations_collection(Vec::new(), cx)
         });
         let saved_text = editor.read(cx).text().clone();
-        let merge_conflicts = parse_merge_conflicts(editor.read(cx).text());
+        let merge_conflicts = if has_conflict_marker {
+            parse_merge_conflicts(&saved_text)
+        } else {
+            Vec::new()
+        };
 
         Self {
             focus: cx.focus_handle(),
@@ -1204,6 +1247,8 @@ impl CodePanel {
             file_error,
             saved_rev: 0,
             dirty_rev: 0,
+            input_snapshot: Some(saved_text.clone()),
+            pending_input_edit: None,
             saved_text,
             save_request_id: 0,
             saved_request_id: 0,
@@ -1238,7 +1283,6 @@ impl CodePanel {
             ghost_replacement: None,
             ghost_context: None,
             ghost_offset: None,
-            diagnostics: Vec::new(),
             applied_lsp_diagnostics: None,
             proxy: None,
             diagnostic_task: None,
@@ -1275,6 +1319,7 @@ impl CodePanel {
             hover_chord_deadline: None,
             is_preview: false,
             show_markdown_preview: is_markdown_path(path),
+            markdown_preview: None,
             git_state: GitFileState::default(),
             git_gutter_markers: GutterDiffMarkers::default(),
             merge_conflicts,
@@ -1293,6 +1338,7 @@ impl CodePanel {
             completion_request_id: 0,
             completion_server_warm: false,
             pending_proxy_completion_request: None,
+            completion_origin: None,
             format_request_id: 0,
             suppress_completion_for_next_edit: false,
             preserve_code_action_request_for_next_edit: false,
@@ -1303,6 +1349,18 @@ impl CodePanel {
             panel_id: PanelId::from(cx.entity_id()),
             tab_group: None,
         }
+    }
+
+    fn reset_editor_content(
+        &mut self,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // set_value bypasses InputEditsEvent.
+        self.editor
+            .update(cx, |editor, cx| editor.set_value(content, window, cx));
+        self.input_snapshot = Some(self.editor.read(cx).text().clone());
     }
 
     pub(crate) fn new_shared(
@@ -1324,6 +1382,7 @@ impl CodePanel {
             editor.set_value(snapshot.content.clone(), window, cx);
             editor.set_disabled(!editable, cx);
         });
+        panel.input_snapshot = Some(panel.editor.read(cx).text().clone());
         panel.loading = false;
         panel.saved_text = panel.editor.read(cx).text().clone();
         panel.refresh_merge_conflicts(panel.saved_text.clone(), cx);
@@ -1374,9 +1433,7 @@ impl CodePanel {
         self.recovery_key = None;
         self.recovery_reply = None;
         self.loading = true;
-        self.editor.update(cx, |editor, cx| {
-            editor.set_value(content, window, cx);
-        });
+        self.reset_editor_content(content, window, cx);
         self.loading = false;
         self.refresh_merge_conflicts(self.editor.read(cx).text().clone(), cx);
         self.dirty = self.editor.read(cx).text() != &self.saved_text;
@@ -1645,9 +1702,7 @@ impl CodePanel {
         self.shared_committed_content = Some(snapshot.content.clone());
         self.loading = true;
         if current != snapshot.content {
-            self.editor.update(cx, |editor, cx| {
-                editor.set_value(snapshot.content.clone(), window, cx);
-            });
+            self.reset_editor_content(snapshot.content.clone(), window, cx);
             self.refresh_merge_conflicts(self.editor.read(cx).text().clone(), cx);
         }
         self.loading = false;
@@ -1692,9 +1747,7 @@ impl CodePanel {
         if local == snapshot.content || local == previous {
             if local != snapshot.content {
                 self.loading = true;
-                self.editor.update(cx, |editor, cx| {
-                    editor.set_value(snapshot.content.clone(), window, cx);
-                });
+                self.reset_editor_content(snapshot.content.clone(), window, cx);
                 self.refresh_merge_conflicts(
                     self.editor.read(cx).text().clone(),
                     cx,
@@ -1744,9 +1797,7 @@ impl CodePanel {
                 self.start_shared_edit_sync(cx);
             } else {
                 self.loading = true;
-                self.editor.update(cx, |editor, cx| {
-                    editor.set_value(snapshot.content.clone(), window, cx);
-                });
+                self.reset_editor_content(snapshot.content.clone(), window, cx);
                 self.refresh_merge_conflicts(
                     self.editor.read(cx).text().clone(),
                     cx,
@@ -1760,9 +1811,7 @@ impl CodePanel {
         }
         if !keep_local {
             self.loading = true;
-            self.editor.update(cx, |editor, cx| {
-                editor.set_value(snapshot.content.clone(), window, cx);
-            });
+            self.reset_editor_content(snapshot.content.clone(), window, cx);
             self.refresh_merge_conflicts(self.editor.read(cx).text().clone(), cx);
             self.loading = false;
             self.dirty = self.editor.read(cx).text() != &self.saved_text;
@@ -1895,9 +1944,9 @@ impl CodePanel {
             && self.is_text_available()
             && let Some(proxy) = self.proxy.as_ref()
         {
-            proxy.sync_editor_snapshot(
+            proxy.sync_editor_rope(
                 self.proxy_path(),
-                self.editor.read(cx).value().to_string(),
+                self.editor.read(cx).text().clone(),
             );
             proxy.refresh_anchors(&[self.proxy_path()]);
         }
@@ -2168,6 +2217,7 @@ impl CodePanel {
                         diagnostics.reset(&text);
                     }
                 });
+                self.input_snapshot = Some(self.editor.read(cx).text().clone());
                 self.refresh_merge_conflicts(
                     self.editor.read(cx).text().clone(),
                     cx,
@@ -2199,7 +2249,6 @@ impl CodePanel {
                 self.show_completions = false;
                 self.clear_ghost_prediction();
                 self.hover_text = None;
-                self.diagnostics.clear();
                 self.applied_lsp_diagnostics = None;
                 self.presentation = None;
                 self.comment_popover_line = None;
@@ -2212,9 +2261,9 @@ impl CodePanel {
                 self.git_task_key = None;
                 self.status = format!("Reloaded {path} from disk").into();
                 if let Some(proxy) = self.proxy.as_ref() {
-                    proxy.sync_editor_snapshot(
+                    proxy.sync_editor_rope(
                         self.proxy_path(),
-                        self.editor.read(cx).value().to_string(),
+                        self.editor.read(cx).text().clone(),
                     );
                     proxy.refresh_anchors(&[self.proxy_path()]);
                 }
@@ -2298,7 +2347,6 @@ impl CodePanel {
         self.completion_editor_height = None;
         self.clear_ghost_prediction();
         self.hover_text = None;
-        self.diagnostics.clear();
         self.applied_lsp_diagnostics = None;
         self.signature_help = None;
         self.signature_help_position = None;
@@ -2341,11 +2389,15 @@ impl CodePanel {
         }
         self.apply_workspace_file_change(&new_path, Ok(disk_text), window, cx);
         if let Some(proxy) = proxy {
-            proxy.sync_editor_snapshot(
+            proxy.sync_editor_rope(
                 std::path::PathBuf::from(&new_path),
-                self.editor.read(cx).value().to_string(),
+                self.editor.read(cx).text().clone(),
             );
             proxy.refresh_anchors(&[std::path::PathBuf::from(&new_path)]);
+        }
+        if was_markdown_preview && !self.show_markdown_preview {
+            self.schedule_semantic_tokens(cx);
+            self.schedule_extension_syntax(cx);
         }
         if disk_matches_saved && !self.external_change_conflict {
             self.status = if self.dirty {
@@ -2696,6 +2748,8 @@ impl CodePanel {
             return;
         }
         self.show_markdown_preview = !self.show_markdown_preview;
+        self.schedule_semantic_tokens(cx);
+        self.schedule_extension_syntax(cx);
         if !self.show_markdown_preview {
             let focus = self.editor.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
@@ -2838,8 +2892,8 @@ impl CodePanel {
                 .map(|proxy| {
                     proxy
                         .anchors_for(&self.proxy_path())
-                        .into_iter()
-                        .map(|anchor| anchor.id)
+                        .iter()
+                        .map(|anchor| anchor.id.clone())
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -3204,6 +3258,7 @@ impl CodePanel {
                 String::new()
             }
         };
+        let has_conflict_marker = text.contains("<<<<<<< ");
         let tab_size_error = self.apply_editor_language_settings(path, cx).err();
         self.presentation = None;
         self.comment_popover_line = None;
@@ -3223,15 +3278,26 @@ impl CodePanel {
             ed.set_highlighter(editor_language(path), cx);
             ed.set_value(text, window, cx);
         });
+        self.input_snapshot = Some(self.editor.read(cx).text().clone());
         self.loading = false;
         self.file_path = path.to_string();
+        self.applied_lsp_diagnostics = None;
         self.completion_server_warm = false;
         self.saved_rev = 0;
         self.dirty_rev = 0;
         self.saved_text = self.editor.read(cx).text().clone();
+        self.merge_conflict_task = None;
+        self.merge_conflict_generation =
+            self.merge_conflict_generation.wrapping_add(1);
+        self.merge_conflicts = if has_conflict_marker {
+            parse_merge_conflicts(&self.saved_text)
+        } else {
+            Vec::new()
+        };
         self.dirty = false;
         self.is_preview = preview;
         self.show_markdown_preview = is_markdown_path(path);
+        self.markdown_preview = None;
         self.active_line = 1;
         self.invalidate_editor_requests();
         self.completions.clear();
@@ -3260,9 +3326,9 @@ impl CodePanel {
         if self.is_text_available()
             && let Some(proxy) = self.proxy.as_ref()
         {
-            proxy.sync_editor_snapshot(
+            proxy.sync_editor_rope(
                 self.proxy_path(),
-                self.editor.read(cx).value().to_string(),
+                self.editor.read(cx).text().clone(),
             );
             proxy.refresh_anchors(&[self.proxy_path()]);
         }
@@ -3503,34 +3569,22 @@ impl CodePanel {
     }
 
     fn sync_proxy_diagnostics(&mut self, cx: &mut App) {
-        let diagnostics = if self.shared_session_id.is_some() {
-            Vec::new()
-        } else {
-            self.proxy
-                .as_ref()
-                .and_then(|proxy| proxy.diagnostics_for(&self.proxy_path()))
-                .unwrap_or_default()
-        };
-        self.diagnostics = diagnostics
-            .iter()
-            .map(|diagnostic| DiagnosticItem {
-                line: diagnostic.range.start.line + 1,
-                message: if diagnostic.message.is_empty() {
-                    "Diagnostic".to_string()
-                } else {
-                    diagnostic.message.clone()
-                },
-                is_error: matches!(
-                    diagnostic.severity,
-                    Some(lsp_types::DiagnosticSeverity::ERROR)
-                ),
-            })
-            .collect();
-
-        if self.applied_lsp_diagnostics.as_ref() == Some(&diagnostics) {
-            return;
+        let diagnostics = self
+            .proxy
+            .as_ref()
+            .filter(|_| self.shared_session_id.is_none())
+            .and_then(|proxy| proxy.diagnostic_snapshot(&self.proxy_path()))
+            .filter(|items| !items.is_empty());
+        match (&self.applied_lsp_diagnostics, &diagnostics) {
+            (None, None) => return,
+            (Some(applied), Some(current)) if Arc::ptr_eq(applied, current) => {
+                return;
+            }
+            _ => {}
         }
-        self.applied_lsp_diagnostics = Some(diagnostics.clone());
+        self.applied_lsp_diagnostics = diagnostics;
+        let diagnostics =
+            self.applied_lsp_diagnostics.as_deref().unwrap_or_default();
         self.editor.update(cx, |editor, cx| {
             let text = editor.text().clone();
             if let Some(editor_diagnostics) = editor.diagnostics_mut() {
@@ -3740,14 +3794,23 @@ impl CodePanel {
             cx.background_executor()
                 .timer(GIT_METADATA_REFRESH_DEBOUNCE)
                 .await;
-            let Ok(Some((key, receiver))) = this.update(cx, |this, cx| {
+            let Ok(Some(snapshot)) = this.read_with(cx, |panel, cx| {
+                (panel.current_git_key().as_ref() == Some(&key))
+                    .then(|| panel.editor.read(cx).text().clone())
+            }) else {
+                return;
+            };
+            let content = cx
+                .background_spawn(async move { snapshot.to_string() })
+                .await;
+            let Ok(Some((key, receiver))) = this.update(cx, |this, _| {
                 if this.current_git_key().as_ref() != Some(&key) {
                     return None;
                 }
-                let receiver = this.proxy.as_ref()?.git_file_state(
-                    key.path.clone(),
-                    this.editor.read(cx).value().to_string(),
-                );
+                let receiver = this
+                    .proxy
+                    .as_ref()?
+                    .git_file_state(key.path.clone(), content);
                 this.git_key = Some(key.clone());
                 Some((key, receiver))
             }) else {
@@ -3824,7 +3887,8 @@ impl CodePanel {
     }
 
     fn schedule_semantic_tokens(&mut self, cx: &mut Context<Self>) {
-        if self.shared_session_id.is_some()
+        if self.show_markdown_preview
+            || self.shared_session_id.is_some()
             || self.shared_conflict.is_some()
             || self.proxy.is_none()
             || !self.is_text_available()
@@ -3853,7 +3917,8 @@ impl CodePanel {
     }
 
     fn schedule_extension_syntax(&mut self, cx: &mut Context<Self>) {
-        if self.proxy.is_none()
+        if self.show_markdown_preview
+            || self.proxy.is_none()
             || !self.is_text_available()
             || self.file_path.is_empty()
         {
@@ -3902,14 +3967,13 @@ impl CodePanel {
             return;
         };
         let path = self.proxy_path();
-        let text_len = self.editor.read(cx).text().len();
+        let snapshot = self.editor.read(cx).text().clone();
+        let text_len = snapshot.len();
         let trace = extension_syntax_trace_enabled();
         let receiver = proxy.extension_syntax(path.clone());
         cx.spawn(async move |this, cx| {
-            let response = cx
-                .background_spawn(async move { receiver.recv().await })
-                .await;
-            let syntax = match response {
+            let response = receiver.recv().await;
+            let mut syntax = match response {
                 Ok(Ok(syntax)) => Some(syntax),
                 Ok(Err(error)) => {
                     eprintln!(
@@ -3926,6 +3990,22 @@ impl CodePanel {
                     None
                 }
             };
+            let response_captures = syntax.as_ref().map_or(0, |syntax| syntax.captures.len());
+            let decorations = if let Some(syntax) = syntax.as_mut().filter(|syntax| {
+                syntax.path == path && syntax.len == text_len && !syntax.captures.is_empty()
+            }) {
+                let Ok(Some(theme)) = this.read_with(cx, |panel, cx| {
+                    (panel.extension_syntax_request_id == request_id && panel.request_generation == generation)
+                        .then(|| cx.theme().highlight_theme.clone())
+                }) else { return; };
+                let captures = std::mem::take(&mut syntax.captures);
+                let source = snapshot.clone();
+                cx.background_spawn(async move {
+                    extension_syntax_decorations(&captures, &source.to_string(), |scope| theme.style.syntax.style(scope))
+                }).await
+            } else {
+                Vec::new()
+            };
             if let Err(error) = this.update(cx, |this, cx| {
                 let current_request_id = this.extension_syntax_request_id;
                 let current_generation = this.request_generation;
@@ -3933,15 +4013,13 @@ impl CodePanel {
                 if current_request_id != request_id
                     || current_generation != generation
                     || current_path != path
+                    || !ropey::extra::esoterica::ropes_are_instances(this.editor.read(cx).text(), &snapshot)
                 {
                     if trace {
                         let response_language = syntax
                             .as_ref()
                             .and_then(|syntax| syntax.language_name.as_deref())
                             .unwrap_or("<none>");
-                        let response_captures = syntax
-                            .as_ref()
-                            .map_or(0, |syntax| syntax.captures.len());
                         let response_path = syntax
                             .as_ref()
                             .map(|syntax| syntax.path.display().to_string())
@@ -3962,11 +4040,9 @@ impl CodePanel {
                     return;
                 }
 
-                let text = this.editor.read(cx).value().to_string();
                 let matching_syntax = syntax.as_ref().filter(|syntax| {
                     syntax.path == path
                         && syntax.len == text_len
-                        && text.len() == text_len
                 });
                 let extension_language_name = matching_syntax
                     .as_ref()
@@ -3986,14 +4062,6 @@ impl CodePanel {
                         line_comment: comments.line_comment.clone(),
                         block_comment: comments.block_comment.clone(),
                     });
-                let decorations = matching_syntax
-                    .map(|syntax| {
-                        let theme = cx.theme().highlight_theme.clone();
-                        extension_syntax_decorations(&syntax.captures, &text, |scope| {
-                            theme.style.syntax.style(scope)
-                        })
-                    })
-                    .unwrap_or_default();
                 if trace {
                     let response_language = syntax
                         .as_ref()
@@ -4001,8 +4069,6 @@ impl CodePanel {
                         .unwrap_or("<none>");
                     let response_revision =
                         syntax.as_ref().map(|syntax| syntax.rev);
-                    let response_captures =
-                        syntax.as_ref().map_or(0, |syntax| syntax.captures.len());
                     let response_path = syntax
                         .as_ref()
                         .map(|syntax| syntax.path.display().to_string())
@@ -4015,7 +4081,7 @@ impl CodePanel {
                         response_language,
                         response_path,
                         syntax.as_ref().map_or(0, |syntax| syntax.len),
-                        text.len(),
+                        text_len,
                         response_captures,
                         matching_syntax.is_some(),
                         decorations.len(),
@@ -4043,43 +4109,57 @@ impl CodePanel {
             return;
         };
         let path = self.proxy_path();
-        let text_len = self.editor.read(cx).text().len();
+        let snapshot = self.editor.read(cx).text().clone();
+        let text_len = snapshot.len();
         let receiver = proxy.semantic_tokens(path.clone());
         cx.spawn(async move |this, cx| {
-            let response = cx
-                .background_spawn(async move { receiver.recv().await })
-                .await;
-            let styles = match response {
-                Ok(Ok(styles)) => Some(styles),
-                Ok(Err(_)) | Err(_) => None,
+            let response = receiver.recv().await;
+            let decorations = match response {
+                Ok(Ok(styles))
+                    if styles.path == path
+                        && styles.len == text_len
+                        && !styles.styles.is_empty() =>
+                {
+                    let Ok(Some(theme)) = this.read_with(cx, |panel, cx| {
+                        (panel.semantic_request_id == request_id
+                            && panel.request_generation == generation)
+                            .then(|| cx.theme().highlight_theme.clone())
+                    }) else {
+                        return;
+                    };
+                    let source = snapshot.clone();
+                    cx.background_spawn(async move {
+                        semantic_text_decorations(
+                            &styles.styles,
+                            &source.to_string(),
+                            |scope| theme.style.syntax.style(scope),
+                        )
+                    })
+                    .await
+                }
+                _ => Vec::new(),
             };
-            let _ = this.update(cx, |this, cx| {
+            if let Err(error) = this.update(cx, |this, cx| {
                 if this.semantic_request_id != request_id
                     || this.request_generation != generation
                     || this.proxy_path() != path
                     || this.shared_session_id.is_some()
                     || this.shared_conflict.is_some()
+                    || !ropey::extra::esoterica::ropes_are_instances(
+                        this.editor.read(cx).text(),
+                        &snapshot,
+                    )
                 {
                     return;
                 }
-
-                let text = this.editor.read(cx).value().to_string();
-                let decorations = styles
-                    .filter(|styles| {
-                        styles.path == path
-                            && styles.len == text_len
-                            && text.len() == text_len
-                    })
-                    .map(|styles| {
-                        let theme = cx.theme().highlight_theme.clone();
-                        semantic_text_decorations(&styles.styles, &text, |scope| {
-                            theme.style.syntax.style(scope)
-                        })
-                    })
-                    .unwrap_or_default();
                 this.semantic_decorations.set(decorations, cx);
                 cx.notify();
-            });
+            }) {
+                eprintln!(
+                    "Could not apply semantic tokens for {}: {error}",
+                    path.display()
+                );
+            }
         })
         .detach();
     }
@@ -4101,46 +4181,42 @@ impl CodePanel {
         let Some(proxy) = self.proxy.clone() else {
             return;
         };
-        if let Some(request_id) = self.pending_proxy_completion_request.take() {
-            proxy.cancel_completion_request(request_id);
-        }
-        self.pending_completion_after_server_start = None;
-        let starting_servers_at_request = proxy
-            .lsp_servers()
-            .into_iter()
-            .filter(|server| !server.is_ready() && !server.is_error())
-            .map(|server| server.name)
-            .collect::<HashSet<_>>();
+        self.cancel_completion_work();
         let path = self.proxy_path();
         let pos = self.cursor_position(cx);
         let generation = self.request_generation;
-        self.completion_request_id = self.completion_request_id.wrapping_add(1);
+        self.completion_origin = Some(pos);
         let request_id = self.completion_request_id;
         let request_path = path.clone();
         let editor = self.editor.read(cx);
         let query = rope_completion_query(editor.text(), editor.cursor());
         let source = editor.text().clone();
-        if let Some(batch) = self
+        // A partial list still needs a fresh server request. Keep its
+        // matching visible rows usable while that request is in flight.
+        let retrigger = context.as_ref().is_some_and(|context| {
+            context.trigger_kind == lsp_types::CompletionTriggerKind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS
+        });
+        let reusable = self
             .completion_cache
             .as_ref()
             .filter(|cache| completion_cache_matches(cache, &path, pos, &query))
-            .map(|cache| cache.batch.clone())
-        {
-            if self.show_completions {
-                let filtered = rank_completions(&self.completions, &query);
-                self.selected_completion = self.matching_completion_index(&filtered);
-                self.completions = filtered;
-                self.show_completions = !self.completions.is_empty();
-                self.completion_context = self
-                    .show_completions
-                    .then(|| self.current_completion_context(cx));
-                self.completion_details.clear();
-                self.completion_caret_top = None;
-                self.completion_caret_left = None;
-                self.completion_available_width = None;
-                self.completion_editor_height = None;
-                cx.notify();
-            }
+            .map(|cache| cache.batch.clone());
+        if (retrigger || reusable.is_some()) && self.show_completions {
+            let filtered = rank_completions(&self.completions, &query);
+            self.selected_completion = self.matching_completion_index(&filtered);
+            self.completions = filtered;
+            self.show_completions = !self.completions.is_empty();
+            self.completion_context = self
+                .show_completions
+                .then(|| self.current_completion_context(cx));
+            self.completion_details.clear();
+            self.completion_caret_top = None;
+            self.completion_caret_left = None;
+            self.completion_available_width = None;
+            self.completion_editor_height = None;
+            cx.notify();
+        }
+        if let Some(batch) = reusable {
             let query_for_filter = query;
             cx.spawn(async move |this, cx| {
                 let items = cx
@@ -4168,6 +4244,7 @@ impl CodePanel {
             .detach();
             return;
         }
+        let starting_servers_at_request = proxy.starting_server_names();
         // The server already has the versioned document. Only the query is
         // echoed through the completion RPC, even on very long lines.
         let (proxy_request_id, rx) =
@@ -4179,7 +4256,7 @@ impl CodePanel {
         } else {
             COLD_COMPLETION_TIMEOUT
         };
-        if query.chars().count() >= 2 {
+        if !self.show_completions && query.chars().nth(1).is_some() {
             let local_source = source.clone();
             let local_query = query.clone();
             let local_path = request_path.clone();
@@ -4557,8 +4634,25 @@ impl CodePanel {
     fn invalidate_editor_requests(&mut self) {
         self.cancel_pending_inline();
         self.signature_trigger_task = None;
-        self.pending_completion_after_server_start = None;
         self.request_generation = self.request_generation.wrapping_add(1);
+        self.cancel_completion_work();
+    }
+
+    fn dismiss_completions(&mut self) {
+        self.cancel_completion_work();
+        self.show_completions = false;
+        self.completion_context = None;
+        self.completion_cache = None;
+        self.completion_details.clear();
+        self.completions.clear();
+    }
+
+    fn cancel_completion_work(&mut self) {
+        // This also fences delayed local ranking, null retries and resolves
+        // which can outlive the transport request.
+        self.completion_request_id = self.completion_request_id.wrapping_add(1);
+        self.completion_origin = None;
+        self.pending_completion_after_server_start = None;
         if let (Some(proxy), Some(request_id)) = (
             self.proxy.as_ref(),
             self.pending_proxy_completion_request.take(),
@@ -5181,7 +5275,7 @@ impl CodePanel {
         else {
             return;
         };
-        let Some(context) = self.completion_context.take() else {
+        let Some(mut context) = self.completion_context.take() else {
             return;
         };
         self.cancel_pending_inline();
@@ -5192,6 +5286,8 @@ impl CodePanel {
             self.status = "Completion is stale; request it again".into();
             return;
         }
+        self.cancel_completion_work();
+        context.request_id = self.completion_request_id;
         if completion.plugin_id != ahead_rpc::plugin::PluginId(0)
             && self.completion_details.get(&self.selected_completion)
                 != Some(&CompletionDetail::Resolved)
@@ -5260,7 +5356,7 @@ impl CodePanel {
             .and_then(|range| line.get(range))
             .unwrap_or_default();
             if let Some(cache) = self.completion_cache.as_ref().filter(|cache| {
-                completion_cache_matches(
+                extends_completion_query(
                     cache,
                     &context.path,
                     context.position,
@@ -5600,18 +5696,12 @@ impl CodePanel {
                     self.accept_completion(window, cx);
                     return;
                 }
-                "escape" => {
-                    self.show_completions = false;
-                    cx.notify();
-                    return;
-                }
                 _ => {}
             }
         }
 
-        if key == "escape"
-            && (self.ghost_text.is_some() || self.pending_inline.is_some())
-        {
+        if key == "escape" {
+            self.dismiss_completions();
             self.cancel_pending_inline();
             self.clear_ghost_prediction();
             cx.notify();
@@ -6202,7 +6292,7 @@ impl CodePanel {
         self.code_actions.clear();
         self.code_actions_position = None;
         self.code_actions_visible = false;
-        self.show_completions = false;
+        self.dismiss_completions();
         self.signature_help = None;
         self.signature_help_position = None;
         self.clear_ghost_prediction();
@@ -7860,23 +7950,22 @@ impl Render for CodePanel {
             .unwrap_or("untitled")
             .to_owned();
 
-        let has_diag = !self.diagnostics.is_empty();
-        let diag_text = self
-            .diagnostics
-            .first()
-            .map(|d| d.message.clone())
-            .unwrap_or_default();
+        let first_diagnostic = self
+            .applied_lsp_diagnostics
+            .as_ref()
+            .and_then(|items| items.first());
+        let has_diag = first_diagnostic.is_some();
+        let diag_text = first_diagnostic
+            .map(|item| item.message.as_str())
+            .filter(|message| !message.is_empty())
+            .unwrap_or("Diagnostic")
+            .to_owned();
         let selected_idx = self.selected_completion;
         let code_panel = cx.entity();
         let tab_handler = self.tab_handler.clone();
         let panel_id = self.panel_id;
 
         let hunks = &self.git_state.hunks;
-        let actor_lines = self
-            .proxy
-            .as_ref()
-            .map(|proxy| agent_anchor_lines(&proxy.anchors_for(&self.proxy_path())))
-            .unwrap_or_default();
         let (line_height, gutter_rows, scroll_offset, snapshot, selected_range) = {
             let editor_state = self.editor.read(cx);
             let line_count = editor_state.text().lines_len().max(1);
@@ -7898,6 +7987,16 @@ impl Render for CodePanel {
                 editor_state.selected_range(),
             )
         };
+        let actor_lines = self
+            .proxy
+            .as_ref()
+            .map(|proxy| {
+                agent_anchor_lines(
+                    &proxy.anchors_for(&self.proxy_path()),
+                    gutter_rows.clone(),
+                )
+            })
+            .unwrap_or_default();
         // Ordinary redraws only need indexed rope reads. Share a contiguous
         // copy when a quote search or an expanded diff actually needs one.
         let editor_text = std::cell::LazyCell::new(|| snapshot.to_string());
@@ -8004,8 +8103,7 @@ impl Render for CodePanel {
         } else {
             self.git_diff_preview = None;
         }
-        let hunk_lines = &self.git_gutter_markers.hunk_lines;
-        let deleted_lines = &self.git_gutter_markers.deleted_lines;
+        let markers = &self.git_gutter_markers;
         let rendered_editor = self
             .git_diff_preview
             .as_ref()
@@ -8260,12 +8358,15 @@ impl Render for CodePanel {
                     cx.stop_propagation();
                 } else if this.code_actions_visible
                     || this.show_completions
+                    || this.completion_origin.is_some()
+                    || this.pending_inline.is_some()
                     || this.ghost_text.is_some()
                     || this.signature_help.is_some()
                     || this.snippet_session.is_some()
                 {
                     this.code_actions_visible = false;
-                    this.show_completions = false;
+                    this.dismiss_completions();
+                    this.cancel_pending_inline();
                     this.clear_ghost_prediction();
                     this.signature_help = None;
                     this.snippet_session = None;
@@ -8672,8 +8773,8 @@ impl Render for CodePanel {
                                     .top(gutter_row_top)
                                     .children(gutter_rows.map(|row| {
                                         let ln = row as u32 + 1;
-                                        let hunk = hunk_lines.get(&ln).copied();
-                                        let is_deleted = deleted_lines.contains(&ln);
+                                        let hunk = markers.hunk_at(ln);
+                                        let is_deleted = markers.deletion_at(ln);
                                         let is_bp = breakpoints.contains(&ln);
                                         let is_execution = execution_line == Some(ln);
                                         let is_agent = actor_lines.contains(&ln);
@@ -9878,24 +9979,17 @@ impl Render for CodePanel {
                     })
             ))
             .when(self.show_markdown_preview, |root| {
-                let markdown = self.editor.read(cx).value().to_string();
+                let preview = MarkdownPreview::for_snapshot(&mut self.markdown_preview, &snapshot, cx);
                 root.child(
                     div()
                         .flex_1()
                         .h_full()
+                        .min_h_0()
                         .min_w_0()
+                        .overflow_hidden()
                         .bg(editor_bg)
                         .p_4()
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!(
-                                    "markdown-preview-{}",
-                                    self.panel_id.as_u64()
-                                )),
-                                SharedString::from(markdown),
-                            )
-                            .scrollable(true),
-                        ),
+                        .child(preview.render(panel_id.as_u64())),
                 )
             })
             // Footer status strip
@@ -9927,6 +10021,190 @@ impl Render for CodePanel {
             )
             .into_any_element()
     }
+}
+
+struct MarkdownPreview {
+    source: Rope,
+    pages: Rc<Vec<SharedString>>,
+    scroll: ListState,
+    pagination: Option<Task<()>>,
+}
+
+const MARKDOWN_PREFIX_BYTES: usize = 16 * 1024;
+
+fn initial_markdown_pages(source: &Rope) -> Vec<SharedString> {
+    let end = source.floor_char_boundary(MARKDOWN_PREFIX_BYTES.min(source.len()));
+    let prefix = source.slice(..end).to_string();
+    // Only complete lines can establish a page boundary. The final page
+    // may still be inside a fence or a wrapped task when the prefix ends.
+    let Some(last_newline) = prefix.rfind('\n') else {
+        return Vec::new();
+    };
+    let mut pages = markdown_pages(&prefix[..=last_newline]);
+    pages.pop();
+    pages
+}
+
+impl MarkdownPreview {
+    fn for_snapshot<'a>(
+        cache: &'a mut Option<Self>,
+        source: &Rope,
+        cx: &mut Context<CodePanel>,
+    ) -> &'a Self {
+        // Reloads and shared edits can replace the rope without a change event.
+        if cache.as_ref().is_some_and(|view| {
+            !ropey::extra::esoterica::ropes_are_instances(&view.source, source)
+        }) {
+            *cache = None;
+        }
+        cache.get_or_insert_with(|| {
+            let (pages, pagination) = if source.len() <= 64 * 1024 {
+                (vec![SharedString::from(source.to_string())], None)
+            } else {
+                let pages = initial_markdown_pages(source);
+                let snapshot = source.clone();
+                let task = cx.spawn(async move |this, cx| {
+                    let pages = cx
+                        .background_spawn({
+                            let snapshot = snapshot.clone();
+                            async move { markdown_pages(&snapshot.to_string()) }
+                        })
+                        .await;
+                    this.update(cx, |panel, cx| {
+                        let Some(preview) = panel.markdown_preview.as_mut() else {
+                            return;
+                        };
+                        if !ropey::extra::esoterica::ropes_are_instances(
+                            &preview.source,
+                            &snapshot,
+                        ) {
+                            return;
+                        }
+                        let anchor = preview.scroll.logical_scroll_top();
+                        preview
+                            .scroll
+                            .reset_with_uniform_height(pages.len(), px(700.));
+                        preview.scroll.scroll_to(anchor);
+                        preview.pages = Rc::new(pages);
+                        preview.pagination = None;
+                        cx.notify();
+                    })
+                    .log_err();
+                });
+                (pages, Some(task))
+            };
+            Self {
+                source: source.clone(),
+                scroll: ListState::new(pages.len(), ListAlignment::Top, px(250.))
+                    .with_uniform_item_height(px(700.)),
+                pages: Rc::new(pages),
+                pagination,
+            }
+        })
+    }
+
+    fn render(&self, panel_id: u64) -> AnyElement {
+        let pages = self.pages.clone();
+        if pages.is_empty() {
+            return div().child("Loading preview…").into_any_element();
+        }
+        if self.pagination.is_none()
+            && let [page] = pages.as_slice()
+        {
+            return TextView::markdown(
+                SharedString::from(format!("markdown-preview-{panel_id}")),
+                page.clone(),
+            )
+            .scrollable(true)
+            .into_any_element();
+        }
+        // A single scrollable TextView measures its entire document. Let GPUI
+        // request just the pages near the viewport, including a little overdraw.
+        let list = gpui_kit::list(self.scroll.clone(), move |index, _, _| {
+            let Some(page) = pages.get(index) else {
+                return div().into_any_element();
+            };
+            TextView::markdown(
+                SharedString::from(format!("markdown-preview-{panel_id}-{index}")),
+                page.clone(),
+            )
+            .into_any_element()
+        })
+        .size_full();
+        div()
+            .relative()
+            .size_full()
+            .child(list)
+            .child(
+                gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll)
+                    .viewport_from_layout(),
+            )
+            .into_any_element()
+    }
+}
+
+fn markdown_pages(text: &str) -> Vec<SharedString> {
+    // Keep ordinary pages below gpui-kit's 4 KiB synchronous parse limit,
+    // so the virtual list can measure a page the first time it is visible.
+    let mut pages = Vec::new();
+    let mut page = String::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut after_blank = false;
+    let mut in_task = false;
+    let mut continuation = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let marker = trimmed.chars().next().filter(|ch| matches!(ch, '`' | '~'));
+        let run =
+            marker.map_or(0, |ch| trimmed.chars().take_while(|c| *c == ch).count());
+        if let Some((ch, length)) = fence {
+            page.push_str(line);
+            if marker == Some(ch)
+                && run >= length
+                && trimmed.trim_start_matches(ch).trim().is_empty()
+            {
+                fence = None;
+                after_blank = true;
+            }
+            continue;
+        }
+        let top_level = line.len() - trimmed.len() <= 3;
+        let new_item = top_level
+            && ["- ", "* ", "+ "]
+                .iter()
+                .any(|prefix| trimmed.starts_with(prefix));
+        let boundary = after_blank
+            || new_item
+            || (top_level && trimmed.starts_with('#'))
+            || run >= 3;
+        let wrapped_task = in_task && line.starts_with("      ") && !boundary;
+        if (page.len() >= 2048 && boundary)
+            || (page.len() + line.len() > 4096 && wrapped_task)
+        {
+            pages.push(SharedString::from(std::mem::take(&mut page)));
+            continuation = wrapped_task;
+        }
+        if top_level && !trimmed.is_empty() {
+            in_task = new_item
+                && trimmed.get(2..).is_some_and(|rest| rest.starts_with('['));
+            continuation = false;
+        }
+        if run >= 3 {
+            fence = marker.map(|ch| (ch, run));
+        }
+        // A continued task without its checkbox prefix otherwise becomes an
+        // indented code block in the next independent Markdown document.
+        page.push_str(if continuation {
+            line.strip_prefix("      ").unwrap_or(line)
+        } else {
+            line
+        });
+        after_blank = trimmed.is_empty();
+    }
+    if !page.is_empty() {
+        pages.push(SharedString::from(page));
+    }
+    pages
 }
 
 fn is_markdown_path(path: &str) -> bool {
@@ -10529,11 +10807,20 @@ fn inline_completion_suffix_overlap(replacement: &str, following: &str) -> usize
 
 fn agent_anchor_lines(
     anchors: &[ahead_rpc::ahead::CodeAnchor],
+    rows: std::ops::Range<usize>,
 ) -> std::collections::HashSet<u32> {
     anchors
         .iter()
         .filter(|anchor| anchor.actor_id == ahead_rpc::ahead::AHEAD_ACTOR_ID)
-        .flat_map(|anchor| anchor.range.start.line..=anchor.range.end.line)
+        .flat_map(|anchor| {
+            let first = anchor
+                .range
+                .start
+                .line
+                .max((rows.start as u32).saturating_add(1));
+            let last = anchor.range.end.line.min(rows.end as u32);
+            first..=last
+        })
         .collect()
 }
 
@@ -11395,6 +11682,71 @@ mod tests {
             vec![3..8]
         );
         assert_eq!(resolved_scopes, vec!["function"]);
+    }
+
+    #[gpui_kit::test]
+    fn markdown_preview_defers_source_highlighting_until_editing(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use ahead_rpc::proxy::{ProxyRequest, ProxyRpc};
+
+        cx.update(gpui_kit::component::init);
+        let workspace = tempfile::tempdir().expect("workspace");
+        let path = workspace.path().join("tasks.md");
+        std::fs::write(&path, "# Tasks\n").expect("markdown");
+        let proxy = crate::proxy_client::ProxyClient::new_for_test(
+            workspace.path().to_owned(),
+        );
+        let rpc = proxy.rpc_for_test();
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            CodePanel::new(path.to_str().expect("path"), window, cx).with_proxy(
+                proxy.clone(),
+                workspace.path().to_str().expect("root"),
+                window,
+                cx,
+            )
+        });
+        let counts = || {
+            let mut semantic = 0;
+            let mut syntax = 0;
+            for message in rpc.rx().try_iter() {
+                match message {
+                    ProxyRpc::Request(
+                        _,
+                        ProxyRequest::GetSemanticTokens { path: target },
+                    ) if target == path => semantic += 1,
+                    ProxyRpc::Request(
+                        _,
+                        ProxyRequest::GetExtensionSyntax { path: target },
+                    ) if target == path => syntax += 1,
+                    _ => {}
+                }
+            }
+            (semantic, syntax)
+        };
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(SEMANTIC_TOKEN_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(counts(), (0, 0), "source is hidden in preview");
+        panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_markdown_view(window, cx)
+        });
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(SEMANTIC_TOKEN_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(counts(), (1, 1), "editing requests both layers");
+        panel.update_in(cx, |panel, window, cx| {
+            panel.schedule_semantic_tokens(cx);
+            panel.schedule_extension_syntax(cx);
+            panel.toggle_markdown_view(window, cx);
+        });
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(SEMANTIC_TOKEN_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(counts(), (0, 0), "preview cancels delayed work");
     }
 
     #[gpui_kit::test]
@@ -15580,6 +15932,81 @@ mod tests {
             context.trigger_kind,
             lsp_types::CompletionTriggerKind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS
         );
+        let pending = panel.read_with(cx, |panel, cx| {
+            assert!(panel.show_completions, "partial results remain visible");
+            assert_eq!(panel.completions[0].item.label, "calculate");
+            assert_eq!(
+                panel.completion_context,
+                Some(panel.current_completion_context(cx))
+            );
+            panel.pending_proxy_completion_request.expect("refresh")
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        proxy.route_core(ahead_rpc::core::CoreNotification::CompletionResponse {
+            request_id: pending,
+            input: "calc".into(),
+            resp: Some(lsp_types::CompletionResponse::Array(vec![
+                lsp_types::CompletionItem {
+                    label: "calculate_late".into(),
+                    ..Default::default()
+                },
+            ])),
+            plugin_id: PluginId(7),
+        });
+        cx.background_executor
+            .advance_clock(LOCAL_COMPLETION_PREVIEW_DELAY);
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert!(!panel.show_completions);
+            assert!(panel.pending_proxy_completion_request.is_none());
+            assert!(panel.completion_cache.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pending_completions_stop_on_escape_and_caret_motion(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::component::init);
+        let directory = tempfile::tempdir().expect("workspace");
+        let path = directory.path().join("main.ts");
+        std::fs::write(&path, "Calculation\nCal").expect("source");
+        let proxy = crate::proxy_client::ProxyClient::new_for_test(
+            directory.path().to_owned(),
+        );
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            CodePanel::new(path.to_str().expect("path"), window, cx)
+        });
+        let focus = panel.update(cx, |panel, cx| {
+            panel.proxy = Some(proxy);
+            panel.editor.update(cx, |editor, cx| {
+                let caret = editor.text().len();
+                editor.set_selected_range(caret..caret, cx);
+                editor.focus_handle(cx)
+            })
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.focus(&focus, cx);
+        });
+        for key in ["escape", "left"] {
+            panel.update(cx, |panel, cx| {
+                panel.request_proxy_completions(cx, false);
+                assert!(panel.pending_proxy_completion_request.is_some());
+                assert!(!panel.show_completions);
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            cx.background_executor
+                .advance_clock(LOCAL_COMPLETION_PREVIEW_DELAY);
+            cx.run_until_parked();
+            panel.read_with(cx, |panel, _| {
+                assert!(panel.pending_proxy_completion_request.is_none(), "{key}");
+                assert!(!panel.show_completions, "{key}");
+            });
+        }
     }
 
     #[gpui_kit::test]
@@ -16395,6 +16822,61 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn editor_forwards_the_exact_typed_range_and_undo(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use ahead_rpc::{
+            delta::DeltaOp,
+            proxy::{ProxyNotification, ProxyRpc},
+        };
+        cx.update(gpui_kit::component::init);
+        let workspace = tempfile::tempdir().expect("workspace");
+        let path = workspace.path().join("words.txt");
+        std::fs::write(&path, "ééé").expect("source");
+        let proxy =
+            crate::proxy_client::ProxyClient::new_for_test(workspace.path().into());
+        let rpc = proxy.rpc_for_test();
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            CodePanel::new(path.to_str().expect("path"), window, cx)
+        });
+        let editor = panel.update(cx, |panel, cx| {
+            proxy.sync_editor_rope(path, panel.editor.read(cx).text().clone());
+            panel.proxy = Some(proxy);
+            panel.editor.clone()
+        });
+        let next_edit = || {
+            rpc.rx()
+                .try_iter()
+                .find_map(|message| match message {
+                    ProxyRpc::Notification(ProxyNotification::EditorEdit {
+                        delta,
+                        ..
+                    }) => Some(delta),
+                    _ => None,
+                })
+                .expect("editor delta")
+        };
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_selected_range(2..2, cx);
+            editor.insert("é", window, cx);
+        });
+        // Prefix/suffix diff would put this at EOF and shift the wrong anchor.
+        let insert = next_edit();
+        assert!(
+            matches!(insert.ops(), [DeltaOp::Retain(2), DeltaOp::Insert(value), DeltaOp::Retain(4)] if value == "é")
+        );
+        let edited = insert.apply(&ropey::Rope::from("ééé"));
+        assert_eq!(edited.to_string(), "éééé");
+        let focus = editor.update(cx, |editor, cx| editor.focus_handle(cx));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.focus(&focus, cx);
+            focus.dispatch_action(&Undo, window, cx);
+        });
+        assert_eq!(next_edit().apply(&edited).to_string(), "ééé");
+    }
+
+    #[gpui_kit::test]
     fn undo_to_saved_content_clears_dirty_state(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::component::init);
         let path = std::env::temp_dir()
@@ -17056,6 +17538,125 @@ mod tests {
         );
     }
 
+    #[gpui_kit::test]
+    fn large_markdown_preview_only_measures_visible_pages(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt;
+        cx.update(gpui_kit::component::init);
+        let directory = tempfile::tempdir().expect("workspace");
+        let path = directory.path().join("TODO.md");
+        std::fs::write(
+            &path,
+            "# Section\n\n- [ ] A task for the editor\n\n".repeat(3000),
+        )
+        .expect("document");
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            CodePanel::new(path.to_str().expect("path"), window, cx)
+        });
+        // Install a fresh preview and inspect its first layout within one
+        // foreground turn, before the scheduler can complete pagination.
+        cx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.markdown_preview = None;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let preview = panel.read(cx).markdown_preview.as_ref().expect("preview");
+            assert!(preview.pagination.is_some());
+            assert!(preview.pages.len() >= 2);
+            assert!(
+                preview.pages.iter().map(|page| page.len()).sum::<usize>()
+                    <= super::MARKDOWN_PREFIX_BYTES
+            );
+            assert!(preview.scroll.bounds_for_item(0).is_some());
+            preview.scroll.scroll_to(gpui_kit::ListOffset {
+                item_ix: 1,
+                offset_in_item: gpui_kit::px(20.),
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let (scroll, last) = panel.read_with(cx, |panel, _| {
+            let preview = panel.markdown_preview.as_ref().expect("preview");
+            assert!(preview.pagination.is_none());
+            (preview.scroll.clone(), preview.pages.len() - 1)
+        });
+        assert!(last > 20);
+        assert_eq!(scroll.logical_scroll_top().item_ix, 1);
+        assert_eq!(
+            scroll.logical_scroll_top().offset_in_item,
+            gpui_kit::px(20.)
+        );
+        assert!(scroll.bounds_for_item(last).is_none());
+        scroll.scroll_to_end();
+        panel.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(scroll.bounds_for_item(last).is_some());
+    }
+
+    #[test]
+    fn markdown_prefix_matches_full_pages_across_fences_and_wrapped_tasks() {
+        let fence =
+            format!("~~~rust\n{}~~~\n", "# heading inside code\n\n".repeat(220));
+        let task =
+            format!("- [ ] Test\n{}", "      続き and more text\n".repeat(4000));
+        let text = format!("# Tasks\n\n{task}\n{fence}\n# Last section\n");
+        let source = Rope::from_str(&text);
+        let pages = super::markdown_pages(&text);
+        let initial = super::initial_markdown_pages(&source);
+        assert!(!initial.is_empty());
+        assert!(pages.starts_with(&initial));
+        let unbroken = "é".repeat(40_000);
+        for block in [
+            unbroken,
+            format!("~~~rust\n{}~~~\n", "code\n".repeat(20_000)),
+        ] {
+            let initial = super::initial_markdown_pages(&Rope::from_str(&block));
+            assert!(initial.is_empty());
+        }
+        assert!(pages.len() > 20);
+        assert!(pages.iter().any(|page| page.contains(&fence)));
+        assert_eq!(
+            pages
+                .iter()
+                .flat_map(|page| page.split_whitespace())
+                .collect::<Vec<_>>(),
+            text.split_whitespace().collect::<Vec<_>>()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn replacing_a_markdown_snapshot_retires_pending_pages(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::component::init);
+        let (panel, cx) = cx
+            .add_window_view(|window, cx| CodePanel::new("example.md", window, cx));
+        panel.update(cx, |panel, cx| {
+            let source = Rope::from_str(&"# A task\n\n".repeat(10_000));
+            let cache = &mut panel.markdown_preview;
+            let preview = super::MarkdownPreview::for_snapshot(cache, &source, cx);
+            let pages = preview.pages.clone();
+            assert!(preview.pagination.is_some());
+            let same =
+                super::MarkdownPreview::for_snapshot(cache, &source.clone(), cx);
+            assert!(std::rc::Rc::ptr_eq(&pages, &same.pages));
+            super::MarkdownPreview::for_snapshot(
+                cache,
+                &Rope::from_str("Changed"),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let edited = panel.markdown_preview.as_ref().expect("updated preview");
+            assert!(edited.pagination.is_none());
+            assert_eq!(edited.pages.len(), 1);
+            assert_eq!(edited.pages[0].as_ref(), "Changed");
+        });
+    }
+
     #[test]
     fn recognizes_markdown_extensions() {
         assert!(is_markdown_path("README.md"));
@@ -17165,13 +17766,10 @@ mod tests {
         let mut markers = super::GutterDiffMarkers::default();
 
         assert!(markers.update(&hunks, 10));
-        assert_eq!(markers.hunk_lines.get(&3), Some(&(3, DiffHunkKind::Added)));
-        assert_eq!(markers.hunk_lines.get(&4), Some(&(3, DiffHunkKind::Added)));
-        assert_eq!(
-            markers.hunk_lines.get(&6),
-            Some(&(6, DiffHunkKind::Modified))
-        );
-        assert!(markers.deleted_lines.contains(&8));
+        assert_eq!(markers.hunk_at(3), Some((3, DiffHunkKind::Added)));
+        assert_eq!(markers.hunk_at(4), Some((3, DiffHunkKind::Added)));
+        assert_eq!(markers.hunk_at(6), Some((6, DiffHunkKind::Modified)));
+        assert!(markers.deletion_at(8));
         assert!(!markers.update(&hunks, 10));
 
         let mut changed_diff_payload = hunks.clone();
@@ -17187,16 +17785,25 @@ mod tests {
             added_hunk.len += 1;
         }
         assert!(markers.update(&changed_geometry, 10));
-        assert_eq!(markers.hunk_lines.get(&5), Some(&(3, DiffHunkKind::Added)));
+        assert_eq!(markers.hunk_at(5), Some((3, DiffHunkKind::Added)));
 
         assert!(!markers.update_line_count(10));
         assert!(markers.update_line_count(7));
-        assert!(markers.deleted_lines.contains(&7));
-        assert!(!markers.deleted_lines.contains(&8));
+        assert!(markers.deletion_at(7));
+        assert!(!markers.deletion_at(8));
         assert!(!markers.update_line_count(7));
 
         assert!(markers.update(&hunks, 6));
-        assert!(markers.deleted_lines.contains(&6));
+        assert!(markers.deletion_at(6));
+
+        let mut large = hunks[0].clone();
+        large.start = 1;
+        large.len = 1_000_000;
+        assert!(markers.update(&[large], 1_000_000));
+        assert_eq!(markers.changed.len(), 1);
+        assert_eq!(markers.hunk_at(1_000_000), Some((1, DiffHunkKind::Added)));
+        assert_eq!(markers.hunk_at(1_000_001), None);
+        assert_eq!(markers.hunk_at(0), None);
     }
 
     #[gpui_kit::test(iterations = 10)]
@@ -17588,9 +18195,14 @@ mod tests {
                 surrounding_context: None,
             };
         let anchors = [anchor("ahead", 2, 4), anchor("human", 3, 5)];
+        assert_eq!(
+            agent_anchor_lines(&[anchor("ahead", 1, u32::MAX)], 100..103),
+            [101, 102, 103].into_iter().collect()
+        );
+        assert!(agent_anchor_lines(&anchors, 4..10).is_empty());
 
         assert_eq!(
-            agent_anchor_lines(&anchors),
+            agent_anchor_lines(&anchors, 0..5),
             [2, 3, 4].into_iter().collect()
         );
     }
@@ -17712,6 +18324,37 @@ mod tests {
             &source[conflicts[0].range.clone()],
             "<<<<<<< HEAD\r\nleft\r\n=======\r\nright\r\n>>>>>>> topic\r\n"
         );
+    }
+
+    #[gpui_kit::test]
+    fn reusing_a_preview_replaces_conflict_markers(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::component::init);
+        let directory = tempfile::tempdir().expect("workspace");
+        let conflict = directory.path().join("conflict.rs");
+        let clean = directory.path().join("notes.md");
+        std::fs::write(&conflict, "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> branch\n")
+            .expect("conflict");
+        std::fs::write(&clean, "# Notes\n").expect("clean");
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            CodePanel::new(conflict.to_str().expect("path"), window, cx)
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            assert_eq!(panel.merge_conflicts.len(), 1);
+            panel.refresh_merge_conflicts(panel.saved_text.clone(), cx);
+            panel.open_file(clean.to_str().expect("path"), true, window, cx);
+            assert!(panel.merge_conflicts.is_empty());
+        });
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(MERGE_CONFLICT_REFRESH_DEBOUNCE);
+        cx.run_until_parked();
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(panel.merge_conflicts.is_empty());
+            panel.open_file(conflict.to_str().expect("path"), true, window, cx);
+            assert_eq!(panel.merge_conflicts.len(), 1);
+        });
     }
 
     #[gpui_kit::test]
@@ -18000,8 +18643,8 @@ mod tests {
             assert_eq!(marker.size.height, initial_marker.size.height);
             panel.read_with(cx, |panel, _| {
                 assert_eq!(
-                    panel.git_gutter_markers.hunk_lines.get(&1),
-                    Some(&(1, DiffHunkKind::Added))
+                    panel.git_gutter_markers.hunk_at(1),
+                    Some((1, DiffHunkKind::Added))
                 );
             });
         }

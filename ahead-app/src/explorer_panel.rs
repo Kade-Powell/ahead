@@ -22,24 +22,26 @@ use crate::proxy_client::ProxyClient;
 pub struct ExplorerPanel {
     pub focus: FocusHandle,
     pub root: String,
-    pub entries: Vec<ExplorerEntry>,
+    directories: HashMap<String, Arc<Vec<ExplorerEntry>>>,
+    scan_task: Option<Task<()>>,
+    expand_task: Option<Task<()>>,
+    ignore_task: Option<Task<()>>,
     pub status: SharedString,
-    git_badges: std::collections::HashMap<String, GitStatuses>,
+    git_badges: Arc<HashMap<String, GitStatuses>>,
     git_badge_task: Option<Task<()>>,
     workspace_change_task: Option<Task<()>>,
-    ignored_paths: HashSet<String>,
+    ignored_paths: Arc<HashSet<String>>,
     pub mailbox_id: usize,
     pub tree_state: Entity<TreeState>,
     _tree_subscription: Subscription,
     trash_handler: Option<std::rc::Rc<dyn Fn(PathBuf, &mut Window, &mut App)>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExplorerEntry {
-    pub name: String,
-    pub path: String,
+    pub name: SharedString,
+    pub path: SharedString,
     pub is_dir: bool,
-    pub depth: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -157,27 +159,25 @@ fn record_git_badge(
 
 impl ExplorerPanel {
     pub fn new(root: &str, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let badges = git_badge_map(root);
         let tree_state = cx.new(|cx| TreeState::new(cx));
-        let tree_subscription = cx.subscribe(&tree_state, |_: &mut Self, _, event, cx| {
-            if matches!(event, TreeEvent::Expanded(_)) {
-                let panel = cx.entity().downgrade();
-                cx.defer(move |cx| {
-                    if let Err(error) = panel.update(cx, |panel, cx| panel.refresh(cx)) {
-                        eprintln!("Explorer panel closed during tree expansion: {error}");
-                    }
-                });
-            }
-        });
+        let tree_subscription =
+            cx.subscribe(&tree_state, |panel: &mut Self, _, event, cx| {
+                if let TreeEvent::Expanded(path) = event {
+                    panel.load_directories(vec![path.to_string()], cx);
+                }
+            });
         let mut panel = Self {
             focus: cx.focus_handle(),
             root: root.to_string(),
-            entries: Vec::new(),
+            directories: HashMap::new(),
+            scan_task: None,
+            expand_task: None,
+            ignore_task: None,
             status: "Explorer ready".into(),
-            git_badges: badges,
+            git_badges: Arc::default(),
             git_badge_task: None,
             workspace_change_task: None,
-            ignored_paths: HashSet::new(),
+            ignored_paths: Arc::default(),
             mailbox_id: cx.entity_id().as_u64() as usize,
             tree_state,
             _tree_subscription: tree_subscription,
@@ -216,33 +216,113 @@ impl ExplorerPanel {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.git_badge_task = None;
-        let (expanded, selected) = tree_state_snapshot(self.tree_state.read(cx));
-        let mut entries = Vec::new();
-        Self::collect(&std::path::PathBuf::from(&self.root), 0, &mut entries);
-        entries.sort_by(|a: &ExplorerEntry, b: &ExplorerEntry| {
-            b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name))
-        });
-        self.entries = entries;
-        self.git_badges = git_badge_map(&self.root);
-        let mut tree_paths = HashSet::new();
-        let tree_items = build_tree_items(
-            std::path::Path::new(&self.root),
-            0,
-            &mut tree_paths,
-            None,
-            Some(&expanded),
-        );
-        self.ignored_paths =
-            git_ignored_paths(std::path::Path::new(&self.root), &tree_paths);
-        self.tree_state.update(cx, |state, cx| {
-            state.set_items(tree_items, cx);
-            if let Some(selected) = selected {
-                let index = state.index_of(&selected);
-                state.set_selected_index(index, cx);
+        self.refresh_git_badges(cx);
+        let root = self.root.clone();
+        let loaded = self.directories.clone();
+        self.scan_task = Some(cx.spawn(async move |this, cx| {
+            let directories = cx
+                .background_spawn(async move {
+                    let mut directories = HashMap::new();
+                    let mut pending = vec![root.clone()];
+                    while let Some(path) = pending.pop() {
+                        let entries = read_directory(&path);
+                        for entry in &entries {
+                            if entry.is_dir
+                                && (path == root
+                                    || loaded.contains_key(entry.path.as_str()))
+                            {
+                                pending.push(entry.path.to_string());
+                            }
+                        }
+                        directories.insert(path, Arc::new(entries));
+                    }
+                    // Changes in unopened subtrees can leave every displayed
+                    // directory unchanged. Compare away from the UI thread.
+                    (directories != loaded).then_some(directories)
+                })
+                .await;
+            if let Err(error) = this.update(cx, |panel, cx| {
+                if let Some(directories) = directories {
+                    panel.expand_task = None;
+                    panel.directories = directories;
+                    panel.rebuild_tree(None, cx);
+                }
+                panel.refresh_ignored_paths(cx);
+            }) {
+                log::debug!("Explorer closed during directory scan: {error}");
             }
+        }));
+    }
+
+    fn load_directories(&mut self, mut paths: Vec<String>, cx: &mut Context<Self>) {
+        // Rebuilding after a scan picks up any other folders expanded while
+        // it was running. Expand All needs just one scan and one tree update.
+        paths.retain(|path| !self.directories.contains_key(path));
+        if paths.is_empty() || self.expand_task.is_some() {
+            return;
+        }
+        self.expand_task = Some(cx.spawn(async move |this, cx| {
+            let directories = cx
+                .background_spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            let entries = Arc::new(read_directory(&path));
+                            (path, entries)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            if let Err(error) = this.update(cx, |panel, cx| {
+                panel.expand_task = None;
+                panel.directories.extend(directories);
+                panel.rebuild_tree(None, cx);
+                panel.refresh_ignored_paths(cx);
+            }) {
+                log::debug!("Explorer closed during expansion: {error}");
+            }
+        }));
+    }
+
+    fn refresh_ignored_paths(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let directories: Vec<_> = self.directories.values().cloned().collect();
+        self.ignore_task = Some(cx.spawn(async move |this, cx| {
+            let ignored = cx
+                .background_spawn(async move {
+                    git_ignored_paths(Path::new(&root), &directories)
+                })
+                .await;
+            if let Err(error) = this.update(cx, |panel, cx| {
+                panel.ignored_paths = Arc::new(ignored);
+                cx.notify();
+            }) {
+                log::debug!("Explorer closed during ignore check: {error}");
+            }
+        }));
+    }
+
+    fn rebuild_tree(&mut self, expansion: Option<bool>, cx: &mut Context<Self>) {
+        // Read selection and expansion at commit time: a scan can race a click.
+        let (expanded, selected) = tree_state_snapshot(self.tree_state.read(cx));
+        let mut missing = Vec::new();
+        let items = build_tree_items(
+            &self.root,
+            &self.directories,
+            0,
+            expansion,
+            &expanded,
+            &mut missing,
+        );
+        self.tree_state.update(cx, |state, cx| {
+            state.set_items(items, cx);
+            let index = selected.and_then(|id| state.index_of(&id));
+            state.set_selected_index(index, cx);
         });
-        self.status = format!("{} entries", self.entries.len()).into();
+        self.load_directories(missing, cx);
+        let count: usize =
+            self.directories.values().map(|entries| entries.len()).sum();
+        self.status = format!("{count} entries").into();
         cx.notify();
     }
 
@@ -253,7 +333,7 @@ impl ExplorerPanel {
                 .background_spawn(async move { git_badge_map(&root) })
                 .await;
             if let Err(error) = this.update(cx, |panel, cx| {
-                panel.git_badges = badges;
+                panel.git_badges = Arc::new(badges);
                 cx.notify();
             }) {
                 eprintln!("Explorer panel closed during Git refresh: {error}");
@@ -262,103 +342,78 @@ impl ExplorerPanel {
     }
 
     fn set_all_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
-        let mut tree_paths = HashSet::new();
-        let tree_items = build_tree_items(
-            Path::new(&self.root),
-            0,
-            &mut tree_paths,
-            Some(expanded),
-            None,
-        );
-        self.tree_state.update(cx, |state, cx| {
-            state.set_items(tree_items, cx);
-        });
-        cx.notify();
-    }
-
-    #[allow(clippy::only_used_in_recursion)]
-    fn collect(dir: &std::path::Path, depth: usize, out: &mut Vec<ExplorerEntry>) {
-        let Ok(read) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut names: Vec<std::path::PathBuf> =
-            read.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        names.sort();
-        for path in names.into_iter().take(400) {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("?")
-                .to_string();
-            if name == ".git" {
-                continue;
-            }
-            let is_dir = path.is_dir();
-            out.push(ExplorerEntry {
-                name,
-                path: path.to_string_lossy().to_string(),
-                is_dir,
-                depth,
-            });
-            if is_dir && depth < 2 {
-                Self::collect(&path, depth + 1, out);
-            }
-        }
+        self.rebuild_tree(Some(expanded), cx);
     }
 }
 
-fn build_tree_items(
-    dir: &std::path::Path,
-    depth: usize,
-    tree_paths: &mut HashSet<String>,
-    expansion: Option<bool>,
-    expanded_paths: Option<&HashMap<String, bool>>,
-) -> Vec<TreeItem> {
+fn read_directory(dir: &str) -> Vec<ExplorerEntry> {
     let Ok(read) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut entries: Vec<std::path::PathBuf> = read
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .collect();
-    entries.sort();
-    entries
-        .into_iter()
-        .take(400)
-        .filter_map(|path| {
-            let name = path.file_name()?.to_str()?.to_string();
+    let mut entries: Vec<_> = read
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
             if name == ".git" {
                 return None;
             }
-            let path_string = path.to_string_lossy().into_owned();
-            tree_paths.insert(path_string.clone());
-            let is_dir = path.is_dir();
+            let path = entry.path();
+            let file_type = entry.file_type().ok()?;
+            Some(ExplorerEntry {
+                name: name.into(),
+                is_dir: file_type.is_dir()
+                    || (file_type.is_symlink() && path.is_dir()),
+                path: SharedString::new(path.to_string_lossy()),
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+fn build_tree_items(
+    dir: &str,
+    directories: &HashMap<String, Arc<Vec<ExplorerEntry>>>,
+    depth: usize,
+    expansion: Option<bool>,
+    expanded_paths: &HashMap<String, bool>,
+    missing: &mut Vec<String>,
+) -> Vec<TreeItem> {
+    let Some(entries) = directories.get(dir) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .map(|entry| {
+            let item = TreeItem::new(entry.path.clone(), entry.name.clone());
+            if !entry.is_dir {
+                return item;
+            }
             let expanded = expansion
-                .or_else(|| {
-                    expanded_paths.and_then(|paths| paths.get(&path_string).copied())
-                })
-                .unwrap_or(depth == 0)
-                && !(expansion == Some(true) && depth >= 2);
-            let mut children = if is_dir && (depth < 2 || expanded) {
-                build_tree_items(
-                    &path,
+                .map(|all| all && depth < 2)
+                .or_else(|| expanded_paths.get(entry.path.as_str()).copied())
+                .unwrap_or(depth == 0);
+            let children = match directories.get(entry.path.as_str()) {
+                Some(children) if children.is_empty() => vec![
+                    TreeItem::new(format!("empty:{}", entry.path), "Empty folder")
+                        .disabled(true),
+                ],
+                Some(_) => build_tree_items(
+                    &entry.path,
+                    directories,
                     depth + 1,
-                    tree_paths,
                     expansion,
                     expanded_paths,
-                )
-            } else {
-                Vec::new()
+                    missing,
+                ),
+                None => {
+                    if expanded {
+                        missing.push(entry.path.to_string());
+                    }
+                    Vec::new()
+                }
             };
-            if is_dir && children.is_empty() {
-                children.push(
-                    TreeItem::new(format!("empty:{path_string}"), "Empty folder")
-                        .disabled(true),
-                );
-            }
-            let item = TreeItem::new(path_string, name)
-                .children(children)
-                .expanded(expanded);
-            Some(item)
+            item.folder(true).children(children).expanded(expanded)
         })
         .collect()
 }
@@ -378,15 +433,34 @@ fn tree_state_snapshot(
 }
 
 fn record_tree_expansion(item: &TreeItem, expanded: &mut HashMap<String, bool>) {
+    if !item.is_folder() {
+        return;
+    }
     expanded.insert(item.id.to_string(), item.is_expanded());
     for child in &item.children {
         record_tree_expansion(child, expanded);
     }
 }
 
+fn write_ignore_paths(
+    writer: impl Write,
+    root: &Path,
+    directories: &[Arc<Vec<ExplorerEntry>>],
+) -> std::io::Result<()> {
+    let mut writer = std::io::BufWriter::with_capacity(32 * 1024, writer);
+    for entry in directories.iter().flat_map(|entries| entries.iter()) {
+        let Ok(relative) = Path::new(entry.path.as_str()).strip_prefix(root) else {
+            continue;
+        };
+        writer.write_all(relative.to_string_lossy().as_bytes())?;
+        writer.write_all(&[0])?;
+    }
+    writer.flush()
+}
+
 fn git_ignored_paths(
     root: &std::path::Path,
-    paths: &HashSet<String>,
+    directories: &[Arc<Vec<ExplorerEntry>>],
 ) -> HashSet<String> {
     let Ok(mut child) = std::process::Command::new("git")
         .args(["check-ignore", "--stdin", "-z"])
@@ -399,24 +473,18 @@ fn git_ignored_paths(
         return HashSet::new();
     };
 
-    let Some(mut stdin) = child.stdin.take() else {
+    let Some(stdin) = child.stdin.take() else {
         return HashSet::new();
     };
-    for path in paths {
-        let Ok(relative) = std::path::Path::new(path).strip_prefix(root) else {
-            continue;
-        };
-        if stdin
-            .write_all(relative.to_string_lossy().as_bytes())
-            .and_then(|_| stdin.write_all(&[0]))
-            .is_err()
-        {
-            return HashSet::new();
-        }
-    }
-    drop(stdin);
-
-    let Ok(output) = child.wait_with_output() else {
+    // Drain stdout while feeding stdin. A large ignored subtree can fill both pipes.
+    let Ok(output) = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if let Err(error) = write_ignore_paths(stdin, root, directories) {
+                log::debug!("Checking Git ignore rules: {error}");
+            }
+        });
+        child.wait_with_output()
+    }) else {
         return HashSet::new();
     };
     output
@@ -863,14 +931,119 @@ impl Render for ExplorerPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ExplorerPanel, GitStatuses, build_tree_items, record_git_badge,
-        relative_path,
-    };
+    use super::{ExplorerPanel, GitStatuses, record_git_badge, relative_path};
     use crate::proxy_client::ProxyClient;
     use ahead_rpc::core::CoreNotification;
     use gpui_kit::TestAppContext;
     use gpui_kit::component::tree::TreeEvent;
+
+    #[test]
+    fn tree_rebuild_reuses_directory_path_and_label_storage() {
+        let entries: std::sync::Arc<Vec<_>> = std::sync::Arc::new(
+            (0..10_000)
+                .map(|index| {
+                    let name = format!("long-enough-to-need-storage-{index:05}.rs");
+                    super::ExplorerEntry {
+                        path: format!("/workspace/{name}").into(),
+                        name: name.into(),
+                        is_dir: false,
+                    }
+                })
+                .collect(),
+        );
+        let directories = std::collections::HashMap::from([(
+            "/workspace".to_string(),
+            entries.clone(),
+        )]);
+        let items = super::build_tree_items(
+            "/workspace",
+            &directories,
+            0,
+            None,
+            &Default::default(),
+            &mut Vec::new(),
+        );
+        assert_eq!(items.len(), entries.len());
+        for (item, entry) in items.iter().zip(entries.iter()) {
+            assert_eq!(item.id.as_ptr(), entry.path.as_ptr());
+            assert_eq!(item.label.as_ptr(), entry.name.as_ptr());
+        }
+    }
+
+    #[test]
+    fn git_ignore_batches_paths_and_flushes_the_partial_tail() {
+        #[derive(Default)]
+        struct Sink {
+            calls: usize,
+            bytes: Vec<u8>,
+        }
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = std::path::Path::new("/workspace");
+        let mut expected = Vec::new();
+        let entries = (0..10_000)
+            .map(|index| {
+                let name = format!("file_{index:05}.rs");
+                let relative = format!("src/{name}");
+                expected.extend_from_slice(relative.as_bytes());
+                expected.push(0);
+                super::ExplorerEntry {
+                    path: root.join(relative).to_string_lossy().into_owned().into(),
+                    name: name.into(),
+                    is_dir: false,
+                }
+            })
+            .collect();
+        let mut sink = Sink::default();
+        super::write_ignore_paths(&mut sink, root, &[std::sync::Arc::new(entries)])
+            .expect("write git input");
+        assert_eq!(sink.bytes, expected);
+        assert_eq!(sink.calls, 6);
+    }
+
+    #[test]
+    fn git_ignore_drains_output_while_streaming_large_directories() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = workspace.path();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .expect("git init")
+                .success()
+        );
+        std::fs::write(root.join(".gitignore"), "*.tmp\n")
+            .expect("write ignore rules");
+        let entries: Vec<_> = (0..10_000)
+            .map(|index| {
+                let name = format!("café {index}.tmp");
+                super::ExplorerEntry {
+                    path: root.join(&name).to_string_lossy().into_owned().into(),
+                    name: name.into(),
+                    is_dir: false,
+                }
+            })
+            .collect();
+        let entries = std::sync::Arc::new(entries);
+        let ignored = super::git_ignored_paths(root, std::slice::from_ref(&entries));
+        assert_eq!(ignored.len(), entries.len());
+        assert!(
+            entries
+                .iter()
+                .all(|entry| ignored.contains(entry.path.as_str()))
+        );
+    }
 
     #[gpui_kit::test]
     fn nested_and_empty_directories_remain_expandable(cx: &mut TestAppContext) {
@@ -894,6 +1067,7 @@ mod tests {
         cx.update(gpui_kit::component::init);
         let (panel, cx) =
             cx.add_window_view(|window, cx| ExplorerPanel::new(&root, window, cx));
+        cx.run_until_parked();
         panel.update(cx, |panel, cx| {
             panel.tree_state.update(cx, |state, cx| {
                 let assets = state
@@ -932,6 +1106,13 @@ mod tests {
             let state = panel.read(cx).tree_state.read(cx);
             assert!(state.index_of(&logo_id).is_some());
         });
+        panel.update(cx, |panel, cx| {
+            panel.load_directories(vec![nested.to_string_lossy().into_owned()], cx);
+            assert!(
+                panel.expand_task.is_none(),
+                "reopening a folder should use the cache"
+            );
+        });
     }
 
     #[gpui_kit::test]
@@ -948,25 +1129,16 @@ mod tests {
         let src_id: gpui_kit::SharedString =
             directory.to_string_lossy().into_owned().into();
         let keep_id = keep.to_string_lossy().into_owned().into();
-        let mut tree_paths = std::collections::HashSet::new();
-        let expanded_paths =
-            std::collections::HashMap::from([(src_id.to_string(), false)]);
-        let tree_items = build_tree_items(
-            workspace.path(),
-            0,
-            &mut tree_paths,
-            None,
-            Some(&expanded_paths),
-        );
         let proxy = ProxyClient::new_for_test(workspace.path().to_owned());
 
         cx.update(gpui_kit::component::init);
         let (panel, cx) =
             cx.add_window_view(|window, cx| ExplorerPanel::new(&root, window, cx));
+        cx.run_until_parked();
         panel.update(cx, |panel, cx| {
             panel.watch_workspace_changes(proxy.clone(), cx);
+            panel.set_all_expanded(false, cx);
             panel.tree_state.update(cx, |state, cx| {
-                state.set_items(tree_items, cx);
                 state.set_selected_index(state.index_of(&keep_id), cx);
             });
         });
@@ -1015,9 +1187,38 @@ mod tests {
             assert_eq!(state.selected_item().map(|item| &item.id), Some(&keep_id));
         });
 
+        let directory_snapshot = panel.read_with(cx, |panel, _| {
+            panel
+                .directories
+                .get(&root)
+                .expect("root directory")
+                .clone()
+        });
         panel.update(cx, |panel, _| panel.status = "No tree rebuild".into());
+        // A new generation with identical directory contents must not reset
+        // the tree's current selection or replace its cached entries.
         proxy.route_core(CoreNotification::WorkspaceFileChange {
-            generation: 2,
+            generation: 3,
+            paths: Vec::new(),
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            assert!(std::sync::Arc::ptr_eq(
+                &directory_snapshot,
+                panel.directories.get(&root).expect("root directory")
+            ));
+            assert_eq!(panel.status.as_ref(), "No tree rebuild");
+            assert_eq!(
+                panel
+                    .tree_state
+                    .read(cx)
+                    .selected_item()
+                    .map(|item| &item.id),
+                Some(&keep_id)
+            );
+        });
+        proxy.route_core(CoreNotification::WorkspaceFileChange {
+            generation: 3,
             paths: Vec::new(),
         });
         cx.run_until_parked();
@@ -1042,6 +1243,7 @@ mod tests {
         cx.update(gpui_kit::component::init);
         let (panel, cx) =
             cx.add_window_view(|window, cx| ExplorerPanel::new(&root, window, cx));
+        cx.run_until_parked();
         let path = workspace
             .path()
             .join("new.rs")
