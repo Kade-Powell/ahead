@@ -71,9 +71,14 @@ matching `[languages.<name>]` table in those same layers. It supports
 `false`, and `80`. AHEAD applies `tab_size` and `hard_tabs` to the editor when a
 file is opened and when language settings change, using the same values
 supplied to installed extensions.
-`preferred_line_length` sets the editor's column ruler and is provided to extensions; it does not yet change editor wrapping. If a language-settings file is invalid,
-the editor keeps its default four-space indentation and reports the problem in
-the editor status.
+
+The editor hides the column ruler by default. To show it, set
+`preferred_line_length` to a positive number under the language's table.
+For example, set `preferred_line_length = 80` under `[languages.Rust]` to mark
+column 80. Set it to `0` to hide a ruler inherited from another layer.
+The setting does not change line wrapping. If a language-settings file is
+invalid, the editor uses four-space indentation, hides the ruler and reports
+the problem in the editor status.
 
 This is an extension-host setting, not a separate AHEAD LSP command setting. At launch, AHEAD recursively merges configured `initialization_options` over the extension's defaults; object fields merge and arrays or scalar values replace. A private `binary` override can set `path`, `arguments`, and `env`, with relative paths resolved from the workspace root. AHEAD watches workspace `.ahead` settings and user-level `~/.ahead/settings.toml`. Changes to server `settings` are sent to the running extension with `workspace/didChangeConfiguration`; changes to its launch command, arguments, environment, or `initialization_options` restart only that language server. Built-in adapters do not use these extension settings. The opt-in real-server smoke verifies live workspace refresh: it disables HTML embedded-CSS validation and observes the existing server clear its diagnostic without a restart. It dispatches the same catalog refresh event as the watcher; the native watcher-to-editor journey is still unverified. Use **Restart** if a change does not take effect.
 

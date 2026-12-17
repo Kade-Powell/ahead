@@ -153,7 +153,22 @@ pub fn language_editor_settings(
     user_home: Option<&Path>,
     language_name: Option<&str>,
 ) -> io::Result<LanguageEditorSettings> {
-    let mut settings = LanguageEditorSettings::default();
+    language_editor_settings_with_defaults(
+        workspace_root,
+        user_home,
+        language_name,
+        LanguageEditorSettings::default(),
+    )
+}
+
+/// The editor can keep its ruler off until configured while extensions still
+/// receive their standard preferred line length.
+pub fn language_editor_settings_with_defaults(
+    workspace_root: &Path,
+    user_home: Option<&Path>,
+    language_name: Option<&str>,
+    mut settings: LanguageEditorSettings,
+) -> io::Result<LanguageEditorSettings> {
     let Some(language_name) = language_name else {
         return Ok(settings);
     };

@@ -769,7 +769,7 @@ pub struct CodePanel {
     pointer_overlay_position: Option<(f32, f32)>,
     inline_blame_position: Option<(u32, f32, f32)>,
     inline_blame_enabled: bool,
-    preferred_line_length: usize,
+    ruler_column: u32,
     pub file_path: String,
     file_error: Option<FileOpenError>,
     pub saved_rev: usize,
@@ -1242,7 +1242,7 @@ impl CodePanel {
             pointer_overlay_position: None,
             inline_blame_position: None,
             inline_blame_enabled: true,
-            preferred_line_length: 80,
+            ruler_column: 0,
             file_path: path.to_string(),
             file_error,
             saved_rev: 0,
@@ -3180,16 +3180,14 @@ impl CodePanel {
             match configured_editor_language_settings(&self.workspace, path) {
                 Ok(settings) => settings,
                 Err(error) => {
-                    self.preferred_line_length =
-                        ahead_core::config::LanguageEditorSettings::default()
-                            .preferred_line_length as usize;
+                    self.ruler_column = 0;
                     self.editor.update(cx, |editor, cx| {
                         editor.set_tab_size(default_editor_tab_size(), cx);
                     });
                     return Err(error);
                 }
             };
-        self.preferred_line_length = settings.preferred_line_length as usize;
+        self.ruler_column = settings.preferred_line_length;
         let tab_size = TabSize {
             tab_size: settings.tab_size as usize,
             hard_tabs: settings.hard_tabs,
@@ -3590,6 +3588,7 @@ impl CodePanel {
             if let Some(editor_diagnostics) = editor.diagnostics_mut() {
                 editor_diagnostics.reset(&text);
                 editor_diagnostics.extend(diagnostics.iter().map(editor_diagnostic));
+                editor.clear_diagnostic_popover(cx);
                 cx.notify();
             }
         });
@@ -7438,37 +7437,72 @@ fn configured_editor_language_settings(
     workspace_root: &str,
     path: &str,
 ) -> Result<ahead_core::config::LanguageEditorSettings, String> {
+    let defaults = ahead_core::config::LanguageEditorSettings {
+        preferred_line_length: 0,
+        ..Default::default()
+    };
     if workspace_root.is_empty() {
-        return Ok(ahead_core::config::LanguageEditorSettings::default());
+        return Ok(defaults);
     }
     let user_home = directories::BaseDirs::new()
         .map(|directories| directories.home_dir().to_path_buf());
     let language = editor_language(path).to_string();
-    let settings = ahead_core::config::language_editor_settings(
+    let settings = ahead_core::config::language_editor_settings_with_defaults(
         std::path::Path::new(workspace_root),
         user_home.as_deref(),
         Some(&language),
+        defaults,
     )
     .map_err(|error| error.to_string())?;
     Ok(settings)
 }
 
-fn line_start_offset(text: &str, offset: usize) -> Option<usize> {
-    let prefix = text.get(..offset)?;
-    Some(prefix.rfind('\n').map_or(0, |newline| newline + 1))
+fn ruler_x(
+    editor: &EditorState,
+    column: u32,
+    window: &Window,
+    cx: &App,
+) -> Option<Pixels> {
+    // GPUI Kit already includes horizontal scrolling in the window-relative
+    // text bounds. The gutter stays fixed in the unscrolled input bounds.
+    let text = editor.text_bounds()?;
+    let input = editor.input_bounds();
+    let gutter = editor.line_number_width();
+    let system = window.text_system();
+    let font_id = system.resolve_font(&font(cx.theme().mono_font_family.clone()));
+    let advance = system.layout_width(font_id, cx.theme().mono_font_size, ' ');
+    let x = text.origin.x + gutter + advance * column as f32;
+    (x >= input.origin.x + gutter && x + px(1.) <= input.right()).then_some(x)
 }
 
-fn monospace_probe_range(
-    text: &str,
-    line_start: usize,
-) -> Option<std::ops::Range<usize>> {
-    let line = text.get(line_start..)?.split('\n').next()?;
-    line.char_indices()
-        .find(|(_, character)| character.is_ascii_graphic() || *character == ' ')
-        .map(|(offset, character)| {
-            let start = line_start + offset;
-            start..start + character.len_utf8()
-        })
+fn column_ruler(
+    editor: &Entity<EditorState>,
+    column: u32,
+    cx: &App,
+) -> Option<impl IntoElement + use<>> {
+    if column == 0 {
+        return None;
+    }
+    let editor = editor.clone();
+    let color = cx.theme().muted_foreground.opacity(0.35);
+    Some(
+        canvas(
+            move |_, window, cx| ruler_x(editor.read(cx), column, window, cx),
+            move |bounds, x, window, _| {
+                if let Some(x) = x {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(x, bounds.origin.y),
+                            size(px(1.), bounds.size.height),
+                        ),
+                        color,
+                    ));
+                }
+            },
+        )
+        .absolute()
+        .inset_0(),
+    )
 }
 
 fn editor_language(path: &str) -> SharedString {
@@ -7950,16 +7984,6 @@ impl Render for CodePanel {
             .unwrap_or("untitled")
             .to_owned();
 
-        let first_diagnostic = self
-            .applied_lsp_diagnostics
-            .as_ref()
-            .and_then(|items| items.first());
-        let has_diag = first_diagnostic.is_some();
-        let diag_text = first_diagnostic
-            .map(|item| item.message.as_str())
-            .filter(|message| !message.is_empty())
-            .unwrap_or("Diagnostic")
-            .to_owned();
         let selected_idx = self.selected_completion;
         let code_panel = cx.entity();
         let tab_handler = self.tab_handler.clone();
@@ -8109,10 +8133,6 @@ impl Render for CodePanel {
             .as_ref()
             .map(|preview| preview.editor.clone())
             .unwrap_or_else(|| self.editor.clone());
-        let ruler_editor = rendered_editor.clone();
-        let ruler_column = self.preferred_line_length;
-        let ruler_color = cx.theme().muted_foreground.opacity(0.35);
-        let ruler_fallback_advance = cx.theme().mono_font_size * 0.6;
         let (breakpoints, execution_line) = self
             .proxy
             .as_ref()
@@ -8520,20 +8540,6 @@ impl Render for CodePanel {
                                         .on_click(cx.listener(|this: &mut Self, _, window, cx| {
                                             this.toggle_markdown_view(window, cx);
                                         })),
-                                )
-                            })
-                            .when(has_diag, |el| {
-                                el.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(IconName::ShieldAlert)
-                                        .child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .text_color(cx.theme().warning)
-                                                .child(diag_text.clone())
-                                        )
                                 )
                             })
                     )
@@ -9138,56 +9144,7 @@ impl Render for CodePanel {
                                             .context_menu(|menu, _, _| menu)
                                             .h_full(),
                                     )
-                                    .child(
-                                        canvas(
-                                            move |bounds, _, cx| {
-                                                if ruler_column == 0 {
-                                                    return None;
-                                                }
-                                                let editor = ruler_editor.read(cx);
-                                                let text = editor.value().to_string();
-                                                let caret = editor.cursor();
-                                                let line_start =
-                                                    line_start_offset(&text, caret)?;
-                                                let line_origin = editor.range_to_bounds(
-                                                    &(line_start..line_start),
-                                                )?;
-                                                let advance = monospace_probe_range(
-                                                    &text,
-                                                    line_start,
-                                                )
-                                                .and_then(|range| {
-                                                    editor.range_to_bounds(&range)
-                                                })
-                                                .map(|glyph| glyph.size.width)
-                                                .unwrap_or(ruler_fallback_advance);
-                                                Some(
-                                                    line_origin.origin.x
-                                                        - bounds.origin.x
-                                                        + advance * ruler_column as f32,
-                                                )
-                                            },
-                                            move |bounds, ruler_x, window, _| {
-                                                if let Some(ruler_x) = ruler_x {
-                                                    window.paint_quad(gpui_kit::fill(
-                                                        gpui_kit::bounds(
-                                                            gpui_kit::point(
-                                                                ruler_x,
-                                                                bounds.origin.y,
-                                                            ),
-                                                            gpui_kit::size(
-                                                                px(1.),
-                                                                bounds.size.height,
-                                                            ),
-                                                        ),
-                                                        ruler_color,
-                                                    ));
-                                                }
-                                            },
-                                        )
-                                        .absolute()
-                                        .inset_0(),
-                                    ),
+                                    .children(column_ruler(&rendered_editor, self.ruler_column, cx)),
                             )
                             .when_some(
                                 pointer_range.filter(|_| self.git_diff_preview.is_none()),
@@ -9386,18 +9343,6 @@ impl Render for CodePanel {
                                         .border_color(cx.theme().primary)
                                         .text_color(cx.theme().primary)
                                         .child(IconName::ArrowRight),
-                                )
-                            })
-                            .when(has_diag, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(6.))
-                                        .right(px(8.))
-                                        .max_w(px(520.))
-                                        .text_size(px(10.))
-                                        .text_color(cx.theme().warning)
-                                        .child(diag_text.clone()),
                                 )
                             })
                             .when_some(
@@ -10849,14 +10794,14 @@ mod tests {
         extension_syntax_style, formatting_edit, git_hunk_preview_text,
         git_hunk_projection, has_unclosed_parenthesis_before_cursor,
         inline_completion_preview, interpolate_insertion, is_markdown_path,
-        is_shared_draft_path, line_start_offset, local_word_completions,
-        location_byte_position, lsp_cursor_position, lsp_snippet,
-        merge_conflict_choice_text, monospace_probe_range, parse_merge_conflicts,
-        presentation_gutter_line, preserve_original_completion_fields,
-        rank_completions, rank_completions_with_local_words,
-        read_renamed_workspace_file, rename_placeholder, renamed_path_for_open_file,
-        semantic_text_decorations, semantic_token_scope, shared_draft_file_path,
-        shared_draft_path, signature_help_view,
+        is_shared_draft_path, local_word_completions, location_byte_position,
+        lsp_cursor_position, lsp_snippet, merge_conflict_choice_text,
+        parse_merge_conflicts, presentation_gutter_line,
+        preserve_original_completion_fields, rank_completions,
+        rank_completions_with_local_words, read_renamed_workspace_file,
+        rename_placeholder, renamed_path_for_open_file, semantic_text_decorations,
+        semantic_token_scope, shared_draft_file_path, shared_draft_path,
+        signature_help_view,
     };
     use crate::proxy_client::{LspCodeAction, LspCompletion};
     use crate::ross::{OpenColumn, OpenLocation};
@@ -10943,14 +10888,54 @@ mod tests {
         );
     }
 
-    #[test]
-    fn line_length_ruler_uses_the_caret_line_and_an_ascii_glyph_probe() {
-        let text = "\t# first\nsecond line";
-        let line_start = line_start_offset(text, 16).expect("valid caret offset");
-        assert_eq!(line_start, 9);
-        assert_eq!(monospace_probe_range(text, line_start), Some(9..10));
-        assert_eq!(line_start_offset("é\nx", 1), None);
-        assert_eq!(monospace_probe_range("\t\n", 0), None);
+    #[gpui_kit::test]
+    fn ruler_tracks_text_when_the_caret_scrolls_offscreen(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{point, px};
+
+        cx.update(gpui_kit::component::init);
+        let directory = tempfile::tempdir().expect("disposable workspace");
+        let path = directory.path().join("main.rs");
+        std::fs::write(&path, "0123456789abcdef\n".repeat(200)).expect("source");
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            CodePanel::new(path.to_str().expect("path"), window, cx)
+        });
+        cx.run_until_parked();
+        let config = ahead_core::config::ensure_workspace_config(directory.path())
+            .expect("workspace settings");
+        std::fs::write(config, "[languages.Rust]\npreferred_line_length = 12\n")
+            .expect("enable ruler");
+        let editor = panel.update(cx, |panel, cx| {
+            assert!(
+                super::column_ruler(&panel.editor, panel.ruler_column, cx).is_none()
+            );
+            panel.workspace = directory.path().to_string_lossy().into_owned();
+            panel
+                .apply_editor_language_settings("main.rs", cx)
+                .expect("settings");
+            assert_eq!(panel.ruler_column, 12);
+            cx.notify();
+            panel.editor.clone()
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        let before = cx.update(|window, cx| {
+            let editor = editor.read(cx);
+            let expected = editor.range_to_bounds(&(12..12)).expect("column 12");
+            let x = super::ruler_x(editor, 12, window, cx).expect("visible ruler");
+            assert!((x - expected.origin.x).abs() < px(1.));
+            assert!(super::ruler_x(editor, u32::MAX, window, cx).is_none());
+            x
+        });
+        editor.update(cx, |editor, cx| {
+            editor.set_scroll_offset(point(px(0.), px(-800.)), cx);
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            let editor = editor.read(cx);
+            assert!(editor.range_to_bounds(&(0..0)).is_none());
+            assert_eq!(super::ruler_x(editor, 12, window, cx), Some(before));
+        });
     }
 
     #[test]
@@ -11813,6 +11798,16 @@ mod tests {
             )
         });
 
+        panel.update(cx, |panel, cx| {
+            panel.comment_session_id = Some("test-session".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let comment_button = cx
+            .debug_bounds("add-comment-selection")
+            .expect("comment action");
+
         let mut diagnostic = lsp_types::Diagnostic::default();
         diagnostic.range = lsp_types::Range::new(
             lsp_types::Position::new(0, 6),
@@ -11829,14 +11824,34 @@ mod tests {
         });
         cx.run_until_parked();
 
-        panel.read_with(cx, |panel, cx| {
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(
+            cx.debug_bounds("add-comment-selection"),
+            Some(comment_button),
+            "file diagnostics must not displace header actions",
+        );
+        let target = panel.read_with(cx, |panel, cx| {
             let editor = panel.editor.read(cx);
+            assert!(editor.diagnostic_popover().is_none());
             let diagnostic = editor
                 .diagnostics()
                 .and_then(|diagnostics| diagnostics.iter().next())
                 .expect("LSP diagnostic should reach the editor");
             assert_eq!(diagnostic.message.as_ref(), "type mismatch");
             assert_eq!(diagnostic.range, 6..11);
+            editor
+                .range_to_bounds(&diagnostic.range)
+                .expect("affected code")
+                .center()
+        });
+        cx.simulate_mouse_move(target, None, Default::default());
+        panel.read_with(cx, |panel, cx| {
+            let hover = panel
+                .editor
+                .read(cx)
+                .diagnostic_popover()
+                .expect("diagnostic on hover");
+            assert_eq!(hover.message.as_ref(), "type mismatch");
         });
 
         proxy.route_core(CoreNotification::PublishDiagnostics {
@@ -11848,6 +11863,7 @@ mod tests {
         });
         cx.run_until_parked();
         panel.read_with(cx, |panel, cx| {
+            assert!(panel.editor.read(cx).diagnostic_popover().is_none());
             assert!(
                 panel
                     .editor

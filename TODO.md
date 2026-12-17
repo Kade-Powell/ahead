@@ -9974,11 +9974,10 @@ It also passed four source-matched app regressions: directory launch,
       shared resolver and applies `tab_size`/`hard_tabs` when attaching a
       workspace, opening a file, and receiving a workspace-settings change;
       invalid settings fall back to four-space indentation with a status error.
-      The editor now displays a column ruler at the configured
-      `preferred_line_length`, using rendered glyph bounds for its monospaced
-      column width. Bounded soft-wrap at that column remains unsupported by the
-      pinned GPUI Kit editor API. The extension host now returns an explicit
-      unsupported-category error instead of silently returning `{}` for
+      The editor shows a ruler only for an explicit, positive
+      `preferred_line_length`. Bounded soft-wrap at that column remains
+      unsupported by the pinned GPUI Kit editor API. The extension host now
+      returns an explicit unsupported-category error instead of silently returning `{}` for
       settings categories outside `language` and `lsp`. Other Zed settings
       categories and rendered acceptance remain open.
       Zed's v0.8 WIT also exposes
